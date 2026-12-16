@@ -1,44 +1,47 @@
 # Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 # SPDX-License-Identifier: AGPL-3.0
-"""Tests for _generate_merged_filename uniqueness when headings collide."""
 
-from openviking.parse.parsers.markdown import MarkdownParser
+from pathlib import Path
+
+import pytest
+
+from openviking.parse.output import LocalParseOutputStore
+from openviking.parse.registry import ParserRegistry
 from openviking_cli.utils.config.parser_config import ParserConfig
 
 
-class TestGenerateMergedFilenameCollision:
-    def _make_parser(self) -> MarkdownParser:
-        return MarkdownParser(ParserConfig())
+async def test_repeated_headings_with_different_section_sizes_preserve_all_groups(tmp_path):
+    source = tmp_path / "notes.md"
+    sections = [f"# Repeated heading\n\nSection {i} " + ("内容" * (22 + i)) for i in range(8)]
+    source.write_text("\n\n".join(sections), encoding="utf-8")
+    store = LocalParseOutputStore(str(tmp_path / "out"))
+    registry = ParserRegistry({"markdown": ParserConfig(max_section_chars=180)})
 
-    def test_duplicate_heading_produces_unique_filenames(self):
-        """Merge groups with same first heading but different content must get unique filenames."""
-        parser = self._make_parser()
+    result = await registry.parse(source, parse_output_store=store)
 
-        group1 = [
-            ("Our Culture", "content about values", 1),
-            ("Our Culture", "content about mission", 2),
-        ]
-        group2 = [
-            ("Our Culture", "content about team", 3),
-            ("Our Culture", "content about vision", 4),
-        ]
+    assert result.artifact_ref is not None
+    files = list(Path(result.artifact_ref.root).rglob("*.md"))
+    assert len(files) == 4
+    assert all("Repeated_heading" in file.name for file in files)
+    bodies = [file.read_text(encoding="utf-8") for file in files]
+    assert all(sum(section in body for body in bodies) == 1 for section in sections)
 
-        name1 = parser._generate_merged_filename(group1)
-        name2 = parser._generate_merged_filename(group2)
 
-        assert name1 != name2, f"Filenames must be unique but both are '{name1}'"
-        assert "Our" in name1 or "Culture" in name1  # Still human-readable
+@pytest.mark.parametrize(
+    ("source_name", "output"),
+    [
+        ("notes.txt", "notes/notes.md"),
+        ("main.py", "main.py/main.md"),
+        ("style.css", "style/style.md"),
+    ],
+)
+async def test_staged_source_keeps_the_name_used_by_the_importer(tmp_path, source_name, output):
+    original = "source content"
+    staged = tmp_path / "temporary-download"
+    staged.write_text(original, encoding="utf-8")
+    store = LocalParseOutputStore(str(tmp_path / "out"))
 
-    def test_single_section_filename_still_works(self):
-        """Single section should still produce a readable filename."""
-        parser = self._make_parser()
+    result = await ParserRegistry().parse(staged, source_name=source_name, parse_output_store=store)
 
-        sections = [("Introduction", "some content", 1)]
-        name = parser._generate_merged_filename(sections)
-
-        assert "Introduction" in name
-
-    def test_empty_sections_returns_merged(self):
-        """Empty sections list should return 'merged'."""
-        parser = self._make_parser()
-        assert parser._generate_merged_filename([]) == "merged"
+    assert result.artifact_ref is not None
+    assert await store.read_bytes(result.artifact_ref, output) == original.encode()

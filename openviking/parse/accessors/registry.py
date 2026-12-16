@@ -6,14 +6,30 @@ Registry for Data Accessors.
 Manages DataAccessor registration and provides automatic source routing.
 """
 
+import inspect
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
+from openviking.observability.log_safety import safe_log_fields, safe_uri_for_log
 from openviking_cli.utils import get_logger
 
 from .base import DataAccessor, LocalResource
 
 logger = get_logger(__name__)
+
+
+def _accepts_var_keyword(func: Callable) -> bool:
+    """Whether ``func`` accepts arbitrary keyword arguments (**kwargs).
+
+    Lets the registry forward accessor-selection hints to modern accessors
+    (e.g. WebFeedAccessor's ``site=True`` override) while staying compatible
+    with accessors whose ``can_handle`` only takes ``source``.
+    """
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return True
+    return any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
 
 
 class AccessorRegistry:
@@ -43,7 +59,15 @@ class AccessorRegistry:
 
             self.register(GitAccessor())
         except Exception as e:
-            logger.debug(f"[AccessorRegistry] Failed to register GitAccessor: {e}")
+            logger.info("Git accessor unavailable error_type=%s", type(e).__name__)
+
+        # WebFeedAccessor - handles sitemap / RSS / Atom URLs (whole-site ingest)
+        try:
+            from .web_feed_accessor import WebFeedAccessor
+
+            self.register(WebFeedAccessor())
+        except Exception as e:
+            logger.info("Web feed accessor unavailable error_type=%s", type(e).__name__)
 
         # HTTPAccessor - handles HTTP/HTTPS URLs
         try:
@@ -51,7 +75,7 @@ class AccessorRegistry:
 
             self.register(HTTPAccessor())
         except Exception as e:
-            logger.debug(f"[AccessorRegistry] Failed to register HTTPAccessor: {e}")
+            logger.info("HTTP accessor unavailable error_type=%s", type(e).__name__)
 
         # FeishuAccessor - handles Feishu/Lark documents
         try:
@@ -59,7 +83,7 @@ class AccessorRegistry:
 
             self.register(FeishuAccessor())
         except Exception as e:
-            logger.debug(f"[AccessorRegistry] Failed to register FeishuAccessor: {e}")
+            logger.info("Feishu accessor unavailable error_type=%s", type(e).__name__)
 
         # LocalAccessor - handles local files (lowest priority)
         try:
@@ -67,7 +91,7 @@ class AccessorRegistry:
 
             self.register(LocalAccessor())
         except Exception as e:
-            logger.debug(f"[AccessorRegistry] Failed to register LocalAccessor: {e}")
+            logger.info("Local accessor unavailable error_type=%s", type(e).__name__)
 
     def register(self, accessor: DataAccessor) -> None:
         """
@@ -89,7 +113,9 @@ class AccessorRegistry:
 
         self._accessors.insert(insert_idx, accessor)
         logger.debug(
-            f"[AccessorRegistry] Registered accessor {accessor.__class__.__name__} with priority {accessor.priority}"
+            "Accessor registered accessor=%s priority=%s",
+            type(accessor).__name__,
+            accessor.priority,
         )
 
     def unregister(self, accessor_name: str) -> bool:
@@ -105,38 +131,32 @@ class AccessorRegistry:
         for i, accessor in enumerate(self._accessors):
             if accessor.__class__.__name__ == accessor_name:
                 del self._accessors[i]
-                logger.debug(f"[AccessorRegistry] Unregistered accessor {accessor_name}")
+                logger.debug(
+                    "Accessor unregistered", extra=safe_log_fields({"operation": accessor_name})
+                )
                 return True
         return False
 
-    def get_accessor(self, source: Union[str, Path]) -> Optional[DataAccessor]:
+    def get_accessor(self, source: Union[str, Path], **kwargs) -> Optional[DataAccessor]:
         """
         Get the highest priority accessor that can handle the source.
 
         Args:
             source: Source string or Path to check
+            **kwargs: Optional accessor-selection hints forwarded to
+                ``can_handle`` (e.g. an explicit ``site=True`` override).
 
         Returns:
             DataAccessor instance or None if no accessor can handle the source
         """
         for accessor in self._accessors:
-            if accessor.can_handle(source):
+            if kwargs and _accepts_var_keyword(accessor.can_handle):
+                handled = accessor.can_handle(source, **kwargs)
+            else:
+                handled = accessor.can_handle(source)
+            if handled:
                 return accessor
         return None
-
-    def list_accessors(self, source: Optional[Union[str, Path]] = None) -> List[DataAccessor]:
-        """
-        List registered accessors.
-
-        Args:
-            source: Optional source to filter by (only returns accessors that can handle it)
-
-        Returns:
-            List of DataAccessor instances
-        """
-        if source is None:
-            return list(self._accessors)
-        return [a for a in self._accessors if a.can_handle(source)]
 
     async def access(self, source: Union[str, Path], **kwargs) -> LocalResource:
         """
@@ -151,11 +171,15 @@ class AccessorRegistry:
         """
         source_str = str(source)
 
-        # Find an accessor - LocalAccessor should always be registered as fallback
-        accessor = self.get_accessor(source)
+        # Find an accessor - LocalAccessor should always be registered as fallback.
+        # Forward kwargs so accessors can honor explicit selection hints (e.g.
+        # args={"site": True}) that aren't inferable from the URL alone.
+        accessor = self.get_accessor(source, **kwargs)
         if accessor:
             logger.debug(
-                f"[AccessorRegistry] Using accessor {accessor.__class__.__name__} for source: {source_str}"
+                "Accessor selected accessor=%s source=%s",
+                type(accessor).__name__,
+                safe_uri_for_log(source_str),
             )
             return await accessor.access(source, **kwargs)
 
@@ -168,7 +192,7 @@ class AccessorRegistry:
     def clear(self) -> None:
         """Remove all registered accessors."""
         self._accessors.clear()
-        logger.debug("[AccessorRegistry] Cleared all accessors from registry")
+        logger.debug("Accessor registry cleared")
 
 
 # Global registry instance

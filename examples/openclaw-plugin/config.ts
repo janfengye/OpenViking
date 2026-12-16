@@ -1,82 +1,170 @@
-import { getEnv } from "./runtime-utils.js";
+import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
-export type MemoryOpenVikingConfig = {
-  mode?: "remote";
-  baseUrl?: string;
-  agent_prefix?: string;
-  apiKey?: string;
-  /** Advanced option. Only needed when explicitly sending tenant identity headers. With a user key the server derives identity from the key. */
-  accountId?: string;
-  /** Advanced option. Only needed when explicitly sending tenant identity headers. */
-  userId?: string;
-  /**
-   * Canonical namespace policy. Must match the server-side account namespace
-   * policy because current /system/status does not expose it.
-   */
-  isolateUserScopeByAgent?: boolean;
-  isolateAgentScopeByUser?: boolean;
-  /**
-   * Deprecated compatibility alias for older hash-based agent space behavior.
-   * Prefer isolateUserScopeByAgent / isolateAgentScopeByUser.
-   */
-  agentScopeMode?: "user_agent" | "agent";
-  targetUri?: string;
-  timeoutMs?: number;
-  autoCapture?: boolean;
-  captureMode?: "semantic" | "keyword";
-  captureMaxLength?: number;
-  autoRecall?: boolean;
-  /** Include resources in auto-recall and default memory_recall search. Default false. */
-  recallResources?: boolean;
-  recallLimit?: number;
-  recallScoreThreshold?: number;
-  /** Maximum total characters injected by auto-recall. */
-  recallMaxInjectedChars?: number;
-  /** @deprecated Auto-recall no longer truncates individual memories. */
-  recallMaxContentChars?: number;
-  recallPreferAbstract?: boolean;
-  /** @deprecated Use recallMaxInjectedChars. */
-  recallTokenBudget?: number;
-  commitTokenThreshold?: number;
-  /**
-   * WM v2: number of most-recent messages to keep live after an afterTurn
-   * commit so the next turn still has immediate context. Forwarded to the
-   * server as `keep_recent_count`. Default 10. The compact path ignores this
-   * value and always passes 0.
-   */
-  commitKeepRecentCount?: number;
-  bypassSessionPatterns?: string[];
-  /**
-   * When true (default), emit structured `openviking: diag {...}` lines (and any future
-   * standard-diagnostics file writes) for assemble/afterTurn. Set false to disable.
-   */
-  emitStandardDiagnostics?: boolean;
-  /** When true, log tenant routing for semantic find and session writes (messages/commit) to the plugin logger. */
-  logFindRequests?: boolean;
+import { getEnv } from "./runtime-utils.js";
+import { resolveKnobs } from "./shared/config-schema.mjs";
+import { buildUserAgent } from "./shared/credentials.mjs";
+import { readPluginVersion } from "./services/setup/package-metadata.js";
+
+export type OpenVikingSecretRef =
+  | { source: "env"; id: string }
+  | { source: "file"; id: string }
+  | { source: "exec"; provider: string; id: string };
+
+/** Accepted for upgrades only; none of these keys changes runtime behavior. */
+export const RETIRED_CONFIG_KEYS = [
+  "serverAuthMode",
+  "targetUri",
+  "commitTokenThresholdRatio",
+  "commitRetentionMode",
+  "commitKeepRecentCount",
+  "recallTargetTypes",
+  "recallResources",
+  "recallMaxInjectedChars",
+  "ingestReplyAssist",
+  "ingestReplyAssistMinSpeakerTurns",
+  "ingestReplyAssistMinChars",
+  "ingestReplyAssistIgnoreSessionPatterns",
+  "agentExperience",
+  "logFindRequests",
+  "traceRecall",
+  "traceRecallPersist",
+  "traceRecallDir",
+  "traceRecallRetentionDays",
+  "traceRecallLoadRecentDays",
+  "traceRecallMaxEntries",
+  "traceRecallMaxResultsPerSearch",
+  "traceRecallPreviewChars",
+  "traceRecallQueryMaxChars",
+  "traceRecallQueryMaxDays",
+  "traceRecallIncludeContentByDefault",
+  "traceRecallIncludeRawUserPreview",
+  "runtimeQueryConfigPath",
+  "enableAddResourceTool",
+  "enabledTools",
+  "disabledTools",
+] as const;
+
+export type ParsedMemoryOpenVikingConfig = {
+  mode: "remote";
+  contextManagementMode: "native";
+  baseUrl: string;
+  apiKey: string;
+  headers: Record<string, string>;
+  accountId: string;
+  userId: string;
+  peer_role: "none" | "sender" | "assistant";
+  peer_prefix: string;
+  timeoutMs: number;
+  autoCapture: boolean;
+  captureMode: "semantic" | "keyword";
+  captureMaxLength: number;
+  autoRecall: boolean;
+  autoRecallTimeoutMs: number;
+  recallCompress: "off" | "server" | "auto";
+  recallLimit: number;
+  recallScoreThreshold: number;
+  recallMaxContentChars: number;
+  recallPreferAbstract: boolean;
+  recallTokenBudget: number;
+  commitTokenThreshold: number;
+  bypassSessionPatterns: string[];
+  emitStandardDiagnostics: boolean;
+  notices: string[];
 };
 
-const DEFAULT_BASE_URL = "http://127.0.0.1:1933";
-const DEFAULT_TARGET_URI = "viking://user/memories";
-const DEFAULT_TIMEOUT_MS = 15000;
-const DEFAULT_CAPTURE_MODE = "semantic";
-const DEFAULT_CAPTURE_MAX_LENGTH = 24000;
-const DEFAULT_RECALL_LIMIT = 6;
-const DEFAULT_RECALL_SCORE_THRESHOLD = 0.15;
-const DEFAULT_RECALL_MAX_CONTENT_CHARS = 5000;
-const DEFAULT_RECALL_PREFER_ABSTRACT = false;
-const DEFAULT_RECALL_MAX_INJECTED_CHARS = 4000;
-const DEFAULT_COMMIT_TOKEN_THRESHOLD = 20000;
-const DEFAULT_COMMIT_KEEP_RECENT_COUNT = 10;
-const DEFAULT_BYPASS_SESSION_PATTERNS: string[] = [];
-const DEFAULT_EMIT_STANDARD_DIAGNOSTICS = false;
-const DEFAULT_AGENT_PREFIX = "";
+export type MemoryOpenVikingConfig = Partial<Omit<ParsedMemoryOpenVikingConfig,
+  "apiKey" | "peer_role" | "contextManagementMode" | "notices">> & {
+  apiKey?: string | OpenVikingSecretRef;
+  peer_role?: ParsedMemoryOpenVikingConfig["peer_role"] | "person";
+  contextManagementMode?: "native" | "openviking";
+} & Partial<Record<typeof RETIRED_CONFIG_KEYS[number], unknown>>;
 
-function resolveAgentPrefix(configured: unknown): string {
-  if (typeof configured === "string" && configured.trim()) {
-    const trimmed = configured.trim();
-    return trimmed === "default" ? DEFAULT_AGENT_PREFIX : trimmed;
+const DEFAULT_BASE_URL = "http://127.0.0.1:1933";
+const ACTIVE_CONFIG_KEYS = [
+  "mode", "contextManagementMode", "baseUrl", "apiKey", "headers", "accountId", "userId",
+  "peer_role", "peer_prefix", "timeoutMs", "autoCapture", "captureMode", "captureMaxLength",
+  "autoRecall", "autoRecallTimeoutMs", "recallCompress", "recallLimit", "recallScoreThreshold",
+  "recallMaxContentChars", "recallPreferAbstract", "recallTokenBudget", "commitTokenThreshold",
+  "bypassSessionPatterns", "emitStandardDiagnostics",
+];
+
+function configNotices(cfg: Record<string, unknown>): string[] {
+  const notices = RETIRED_CONFIG_KEYS.filter((key) => key in cfg).map((key) => {
+    const guidance = ["enabledTools", "disabledTools", "enableAddResourceTool"].includes(key)
+      ? ' Use OpenClaw tools.deny (for example ["openviking__rm", "openviking__mv", "openviking__forget"] to block deletion and moves across server versions) or mcp.servers.openviking.toolFilter.'
+      : key.startsWith("commit") ? " OpenViking's server session policy now controls commits."
+      : key.startsWith("traceRecall") || key === "runtimeQueryConfigPath" || key === "logFindRequests"
+        ? " Use debug logs for diagnosis." : "";
+    return `OpenViking config ${key} is retired and ignored.${guidance}`;
+  });
+  if (cfg.contextManagementMode === "openviking") {
+    notices.push("OpenViking no longer manages history; OpenClaw's own compaction is used.");
   }
-  return DEFAULT_AGENT_PREFIX;
+  if (cfg.peer_role === undefined) {
+    notices.push('OpenViking peer_role now defaults to "sender", including owner messages. Set "none" explicitly to keep shared user memory.');
+  }
+  if (cfg.peer_role === "assistant") {
+    notices.push("OpenViking assistant mode retains agent peers for recall and capture; MCP tools have no agent identity because OpenClaw's resolver does not provide it.");
+  }
+  return notices;
+}
+
+function resolveSecret(
+  value: string | OpenVikingSecretRef | undefined | null,
+  label: string,
+): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") {
+    throw new Error(
+      `OpenViking ${label} must be a plain string or a SecretRef object ` +
+        `({source:"env"|"file", id})`,
+    );
+  }
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.id !== "string" || !obj.id) {
+    throw new Error(`OpenViking ${label} SecretRef requires a non-empty string "id"`);
+  }
+  const id = obj.id;
+  switch (obj.source) {
+    case "env": {
+      const envValue = getEnv(id);
+      if (!envValue) {
+        throw new Error(
+          `OpenViking ${label} SecretRef env source: environment variable ${id} is not set or empty`,
+        );
+      }
+      return envValue;
+    }
+    case "file": {
+      const resolvedPath = expandHomeDir(id);
+      try {
+        const contents = readFileSync(resolvedPath, "utf8");
+        return contents.trim();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `OpenViking ${label} SecretRef file source: cannot read ${resolvedPath} (${msg})`,
+        );
+      }
+    }
+    case "exec": {
+      throw new Error(
+        `OpenViking ${label} SecretRef exec source is not supported in the packaged plugin ` +
+          `(marketplace install scanners block subprocess execution). Export the secret to an ` +
+          `environment variable ({source:"env"}) or a file ({source:"file"}) instead, e.g. ` +
+          `OPENVIKING_API_KEY=$(op read ${id}).`,
+      );
+    }
+    default:
+      throw new Error(
+        `OpenViking ${label} SecretRef has unknown source "${String(
+          (obj as Record<string, unknown>).source,
+        )}". Supported: "env" | "file".`,
+      );
+  }
 }
 
 function resolveEnvVars(value: string): string {
@@ -87,6 +175,16 @@ function resolveEnvVars(value: string): string {
     }
     return envValue;
   });
+}
+
+function expandHomeDir(value: string): string {
+  if (value === "~") {
+    return homedir();
+  }
+  if (value.startsWith("~/")) {
+    return `${homedir()}${value.slice(1)}`;
+  }
+  return value;
 }
 
 function toNumber(value: unknown, fallback: number): number {
@@ -118,359 +216,125 @@ function toStringArray(value: unknown, fallback: string[]): string[] {
   return fallback;
 }
 
-/** True when env is 1 / true / yes (case-insensitive). Used for debug flags without editing plugin JSON. */
-function envFlag(name: string): boolean {
-  const v = getEnv(name);
-  if (v == null || v === "") {
-    return false;
+function toStringRecord(value: unknown, label: string): Record<string, string> {
+  if (value === undefined || value === null) {
+    return {};
   }
-  const t = String(v).trim().toLowerCase();
-  return t === "1" || t === "true" || t === "yes";
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const record = value as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(record)) {
+    if (typeof val !== "string") {
+      throw new Error(`${label}.${key} must be a string`);
+    }
+    out[key] = val;
+  }
+  return out;
 }
 
-function assertAllowedKeys(value: Record<string, unknown>, allowed: string[], label: string) {
-  const unknown = Object.keys(value).filter((key) => !allowed.includes(key));
-  if (unknown.length === 0) {
-    return;
-  }
-  throw new Error(`${label} has unknown keys: ${unknown.join(", ")}`);
-}
-
-function resolveDefaultBaseUrl(): string {
-  const fromEnv = getEnv("OPENVIKING_BASE_URL") || getEnv("OPENVIKING_URL");
-  if (fromEnv) {
-    return fromEnv;
-  }
-  return DEFAULT_BASE_URL;
+function integer(value: unknown, fallback: number, min: number, max = Infinity): number {
+  return Math.max(min, Math.min(max, Math.floor(toNumber(value, fallback))));
 }
 
 export const memoryOpenVikingConfigSchema = {
-  parse(value: unknown): Required<MemoryOpenVikingConfig> {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      value = {};
+  parse(value: unknown): ParsedMemoryOpenVikingConfig {
+    const cfg = value && typeof value === "object" && !Array.isArray(value)
+      ? value as Record<string, unknown> : {};
+    const allowed = new Set<string>([...ACTIVE_CONFIG_KEYS, ...RETIRED_CONFIG_KEYS]);
+    const unknown = Object.keys(cfg).filter((key) => !allowed.has(key));
+    if (unknown.length) throw new Error(`openviking config has unknown keys: ${unknown.join(", ")}`);
+    if (cfg.contextManagementMode !== undefined && !["native", "openviking"].includes(String(cfg.contextManagementMode))) {
+      throw new Error("contextManagementMode must be native or openviking");
     }
-    const cfg = value as Record<string, unknown>;
-    if ("agentId" in cfg) {
-      if (!("agent_prefix" in cfg)) {
-        cfg.agent_prefix = cfg.agentId;
-      }
-      delete cfg.agentId;
+    const rawRole = typeof cfg.peer_role === "string" ? cfg.peer_role.trim().toLowerCase() : cfg.peer_role;
+    const role = rawRole === "person" ? "sender" : rawRole === undefined ? "sender" : rawRole;
+    if (!["none", "sender", "assistant"].includes(String(role))) {
+      throw new Error('openviking peer_role must be "none", "assistant", or "sender" (legacy alias: "person")');
     }
-    assertAllowedKeys(
-      cfg,
-      [
-        "mode",
-        "baseUrl",
-        "agent_prefix",
-        "agentId",
-        "serverAuthMode",
-        "apiKey",
-        "accountId",
-        "userId",
-        "isolateUserScopeByAgent",
-        "isolateAgentScopeByUser",
-        "agentScopeMode",
-        "targetUri",
-        "timeoutMs",
-        "autoCapture",
-        "captureMode",
-        "captureMaxLength",
-        "autoRecall",
-        "recallResources",
-        "recallLimit",
-        "recallScoreThreshold",
-        "recallMaxInjectedChars",
-        "recallMaxContentChars",
-        "recallPreferAbstract",
-        "recallTokenBudget",
-        "commitTokenThreshold",
-        "commitKeepRecentCount",
-        "bypassSessionPatterns",
-        "ingestReplyAssist",
-        "ingestReplyAssistMinSpeakerTurns",
-        "ingestReplyAssistMinChars",
-        "ingestReplyAssistIgnoreSessionPatterns",
-        "emitStandardDiagnostics",
-        "logFindRequests",
-      ],
-      "openviking config",
-    );
-
-    const mode = "remote" as const;
-    const rawBaseUrl = typeof cfg.baseUrl === "string" ? cfg.baseUrl : resolveDefaultBaseUrl();
-    const resolvedBaseUrl = resolveEnvVars(rawBaseUrl).replace(/\/+$/, "");
-    const rawApiKey = typeof cfg.apiKey === "string" ? cfg.apiKey : getEnv("OPENVIKING_API_KEY");
-    const captureMode = cfg.captureMode;
-    if (
-      typeof captureMode !== "undefined" &&
-      captureMode !== "semantic" &&
-      captureMode !== "keyword"
-    ) {
-      throw new Error(`openviking captureMode must be "semantic" or "keyword"`);
+    if (cfg.captureMode !== undefined && cfg.captureMode !== "semantic" && cfg.captureMode !== "keyword") {
+      throw new Error('openviking captureMode must be "semantic" or "keyword"');
     }
-
-    const accountId =
-      typeof cfg.accountId === "string" && cfg.accountId.trim()
-        ? cfg.accountId.trim()
-        : (getEnv("OPENVIKING_ACCOUNT_ID")?.trim() || "");
-    const userId =
-      typeof cfg.userId === "string" && cfg.userId.trim()
-        ? cfg.userId.trim()
-        : (getEnv("OPENVIKING_USER_ID")?.trim() || "");
-
-    const hasExplicitAgentScopeMode =
-      typeof cfg.agentScopeMode === "string" || getEnv("OPENVIKING_AGENT_SCOPE_MODE") !== undefined;
-    const rawAgentScope = cfg.agentScopeMode ?? getEnv("OPENVIKING_AGENT_SCOPE_MODE");
-    const agentScopeMode =
-      rawAgentScope === "user_agent" ? "user_agent" as const : "agent" as const;
-    const explicitIsolateUserScopeByAgent =
-      typeof cfg.isolateUserScopeByAgent === "boolean"
-        ? cfg.isolateUserScopeByAgent
-        : undefined;
-    const explicitIsolateAgentScopeByUser =
-      typeof cfg.isolateAgentScopeByUser === "boolean"
-        ? cfg.isolateAgentScopeByUser
-        : undefined;
-    const envIsolateUserScopeByAgent =
-      explicitIsolateUserScopeByAgent === undefined &&
-      getEnv("OPENVIKING_ISOLATE_USER_SCOPE_BY_AGENT") !== undefined
-        ? envFlag("OPENVIKING_ISOLATE_USER_SCOPE_BY_AGENT")
-        : undefined;
-    const envIsolateAgentScopeByUser =
-      explicitIsolateAgentScopeByUser === undefined &&
-      getEnv("OPENVIKING_ISOLATE_AGENT_SCOPE_BY_USER") !== undefined
-        ? envFlag("OPENVIKING_ISOLATE_AGENT_SCOPE_BY_USER")
-        : undefined;
-    const isolateUserScopeByAgent =
-      explicitIsolateUserScopeByAgent ??
-      envIsolateUserScopeByAgent ??
-      false;
-    const isolateAgentScopeByUser =
-      explicitIsolateAgentScopeByUser ??
-      envIsolateAgentScopeByUser ??
-      (hasExplicitAgentScopeMode && agentScopeMode === "user_agent" ? true : false);
-    const recallMaxInjectedChars = Math.max(
-      100,
-      Math.min(
-        50000,
-        Math.floor(
-          toNumber(
-            cfg.recallMaxInjectedChars,
-            toNumber(cfg.recallTokenBudget, DEFAULT_RECALL_MAX_INJECTED_CHARS),
-          ),
-        ),
-      ),
-    );
-
+    const rawCompress = String(getEnv("OPENVIKING_RECALL_COMPRESS") ?? cfg.recallCompress ?? "off").trim().toLowerCase();
+    const compress = ["1", "true", "yes"].includes(rawCompress) ? "auto"
+      : ["0", "false", "no"].includes(rawCompress) ? "off" : rawCompress;
+    if (compress !== "off" && compress !== "server" && compress !== "auto") {
+      throw new Error("openviking recallCompress must be server, auto or off (no local compressor)");
+    }
+    const rawApiKey = (cfg.apiKey ?? getEnv("OPENVIKING_API_KEY")) as string | OpenVikingSecretRef | undefined;
+    const prefix = typeof cfg.peer_prefix === "string" ? cfg.peer_prefix.trim() : "";
     return {
-      mode,
-      baseUrl: resolvedBaseUrl,
-      agent_prefix: resolveAgentPrefix(cfg.agent_prefix),
-      apiKey: rawApiKey ? resolveEnvVars(rawApiKey) : "",
-      accountId,
-      userId,
-      isolateUserScopeByAgent,
-      isolateAgentScopeByUser,
-      agentScopeMode,
-      targetUri: typeof cfg.targetUri === "string" ? cfg.targetUri : DEFAULT_TARGET_URI,
-      timeoutMs: Math.max(1000, Math.floor(toNumber(cfg.timeoutMs, DEFAULT_TIMEOUT_MS))),
+      mode: "remote",
+      contextManagementMode: "native",
+      baseUrl: resolveEnvVars(typeof cfg.baseUrl === "string" ? cfg.baseUrl
+        : getEnv("OPENVIKING_BASE_URL") || getEnv("OPENVIKING_URL") || DEFAULT_BASE_URL).replace(/\/+$/, ""),
+      apiKey: resolveEnvVars(resolveSecret(rawApiKey, "config.apiKey")),
+      headers: toStringRecord(cfg.headers, "openviking config headers"),
+      accountId: typeof cfg.accountId === "string" && cfg.accountId.trim()
+        ? cfg.accountId.trim() : getEnv("OPENVIKING_ACCOUNT_ID")?.trim() || "",
+      userId: typeof cfg.userId === "string" && cfg.userId.trim()
+        ? cfg.userId.trim() : getEnv("OPENVIKING_USER_ID")?.trim() || "",
+      peer_role: role as ParsedMemoryOpenVikingConfig["peer_role"],
+      peer_prefix: prefix === "default" ? "" : prefix,
+      timeoutMs: integer(cfg.timeoutMs, 15000, 1000),
       autoCapture: cfg.autoCapture !== false,
-      captureMode: captureMode ?? DEFAULT_CAPTURE_MODE,
-      captureMaxLength: Math.max(
-        200,
-        Math.min(200_000, Math.floor(toNumber(cfg.captureMaxLength, DEFAULT_CAPTURE_MAX_LENGTH))),
-      ),
+      captureMode: cfg.captureMode === "keyword" ? "keyword" : "semantic",
+      captureMaxLength: integer(cfg.captureMaxLength, 24000, 200, 200000),
       autoRecall: cfg.autoRecall !== false,
-      recallResources: cfg.recallResources === true || envFlag("OPENVIKING_RECALL_RESOURCES"),
-      recallLimit: Math.max(1, Math.floor(toNumber(cfg.recallLimit, DEFAULT_RECALL_LIMIT))),
-      recallScoreThreshold: Math.min(
-        1,
-        Math.max(0, toNumber(cfg.recallScoreThreshold, DEFAULT_RECALL_SCORE_THRESHOLD)),
-      ),
-      recallMaxContentChars: Math.max(
-        50,
-        Math.min(10000, Math.floor(toNumber(cfg.recallMaxContentChars, DEFAULT_RECALL_MAX_CONTENT_CHARS))),
-      ),
-      recallPreferAbstract:
-        typeof cfg.recallPreferAbstract === "boolean"
-          ? cfg.recallPreferAbstract
-          : DEFAULT_RECALL_PREFER_ABSTRACT,
-      recallMaxInjectedChars,
-      recallTokenBudget: recallMaxInjectedChars,
-      commitTokenThreshold: Math.max(
-        0,
-        Math.min(100_000, Math.floor(toNumber(cfg.commitTokenThreshold, DEFAULT_COMMIT_TOKEN_THRESHOLD))),
-      ),
-      commitKeepRecentCount: Math.max(
-        0,
-        Math.min(
-          1_000,
-          Math.floor(toNumber(cfg.commitKeepRecentCount, DEFAULT_COMMIT_KEEP_RECENT_COUNT)),
-        ),
-      ),
-      bypassSessionPatterns: toStringArray(
-        cfg.bypassSessionPatterns,
-        toStringArray(
-          cfg.ingestReplyAssistIgnoreSessionPatterns,
-          DEFAULT_BYPASS_SESSION_PATTERNS,
-        ),
-      ),
-      emitStandardDiagnostics:
-        typeof cfg.emitStandardDiagnostics === "boolean"
-          ? cfg.emitStandardDiagnostics
-          : DEFAULT_EMIT_STANDARD_DIAGNOSTICS,
-      logFindRequests:
-        cfg.logFindRequests === true ||
-        envFlag("OPENVIKING_LOG_ROUTING") ||
-        envFlag("OPENVIKING_DEBUG"),
+      autoRecallTimeoutMs: integer(cfg.autoRecallTimeoutMs, 15000, 1000, 300000),
+      recallCompress: compress,
+      recallLimit: integer(cfg.recallLimit, 6, 1),
+      recallScoreThreshold: Math.min(1, Math.max(0, toNumber(cfg.recallScoreThreshold, 0.15))),
+      recallMaxContentChars: integer(cfg.recallMaxContentChars, 5000, 50, 10000),
+      recallPreferAbstract: cfg.recallPreferAbstract === true,
+      recallTokenBudget: integer(cfg.recallTokenBudget, 2000, 200, 50000),
+      commitTokenThreshold: integer(cfg.commitTokenThreshold, 100000, 1000, 1000000),
+      bypassSessionPatterns: toStringArray(cfg.bypassSessionPatterns, []),
+      emitStandardDiagnostics: cfg.emitStandardDiagnostics === true,
+      notices: configNotices(cfg),
     };
   },
   uiHints: {
-    baseUrl: {
-      label: "OpenViking Base URL",
-      placeholder: DEFAULT_BASE_URL,
-      help: "HTTP URL when mode is remote (or use ${OPENVIKING_BASE_URL})",
-    },
-    agent_prefix: {
-      label: "Agent Prefix",
-      placeholder: "optional-prefix",
-      help: 'Optional prefix for OpenViking X-OpenViking-Agent. Empty means use OpenClaw ctx.agentId directly. Non-empty values are prepended as "<prefix>_<ctx.agentId>" (sanitized to [a-zA-Z0-9_-]). If ctx.agentId is unavailable, OpenClaw default agent "main" is used.',
-    },
-    apiKey: {
-      label: "OpenViking API Key",
-      sensitive: true,
-      placeholder: "${OPENVIKING_API_KEY}",
-      help: "Optional API key for OpenViking server",
-    },
-    accountId: {
-      label: "Account ID",
-      placeholder: "(derived from API key)",
-      help: "Advanced option. Tenant account ID. Only needed when explicitly sending identity headers, such as root-key or trusted deployments. With a user key the server derives identity from the key.",
-      advanced: true,
-    },
-    userId: {
-      label: "User ID",
-      placeholder: "(derived from API key)",
-      help: "Advanced option. Tenant user ID. Only needed when explicitly sending identity headers.",
-      advanced: true,
-    },
-    isolateUserScopeByAgent: {
-      label: "Isolate User Scope By Agent",
-      placeholder: "false",
-      help: "Canonical namespace policy. false (default): user alias expands to viking://user/<user_id>/... . true: expands to viking://user/<user_id>/agent/<agent_id>/... . Must match the server-side account namespace policy.",
-      advanced: true,
-    },
-    isolateAgentScopeByUser: {
-      label: "Isolate Agent Scope By User",
-      placeholder: "false",
-      help: "Canonical namespace policy. false (default): agent alias expands to viking://agent/<agent_id>/... . true: expands to viking://agent/<agent_id>/user/<user_id>/... . Must match the server-side account namespace policy.",
-      advanced: true,
-    },
-    agentScopeMode: {
-      label: "Deprecated Agent Scope Mode",
-      placeholder: "agent",
-      help: 'Deprecated compatibility alias for older routing behavior. Prefer isolateUserScopeByAgent / isolateAgentScopeByUser. Mapping: explicit "user_agent" => false/true, explicit "agent" => false/false. When fully unset, the plugin defaults to false/false to match the current server-side default policy.',
-      advanced: true,
-    },
-    targetUri: {
-      label: "Search Target URI",
-      placeholder: DEFAULT_TARGET_URI,
-      help: "Default OpenViking target URI for memory search",
-    },
-    timeoutMs: {
-      label: "Request Timeout (ms)",
-      placeholder: String(DEFAULT_TIMEOUT_MS),
-      advanced: true,
-    },
-    autoCapture: {
-      label: "Auto-Capture",
-      help: "Extract memories from recent conversation messages via OpenViking sessions",
-    },
-    captureMode: {
-      label: "Capture Mode",
-      placeholder: DEFAULT_CAPTURE_MODE,
-      advanced: true,
-      help: '"semantic" captures all eligible user text and relies on OpenViking extraction; "keyword" uses trigger regex first.',
-    },
-    captureMaxLength: {
-      label: "Capture Max Length",
-      placeholder: String(DEFAULT_CAPTURE_MAX_LENGTH),
-      advanced: true,
-      help: "Maximum sanitized user text length allowed for auto-capture.",
-    },
-    autoRecall: {
-      label: "Auto-Recall",
-      help: "Inject relevant OpenViking memories into agent context",
-    },
-    recallResources: {
-      label: "Recall Resources",
-      help: "Include resources (viking://resources) in auto-recall and default memory_recall search. Enables account-level shared knowledge retrieval.",
-      advanced: true,
-    },
-    recallLimit: {
-      label: "Recall Limit",
-      placeholder: String(DEFAULT_RECALL_LIMIT),
-      advanced: true,
-    },
-    recallScoreThreshold: {
-      label: "Recall Score Threshold",
-      placeholder: String(DEFAULT_RECALL_SCORE_THRESHOLD),
-      advanced: true,
-    },
-    recallMaxInjectedChars: {
-      label: "Recall Max Injected Chars",
-      placeholder: String(DEFAULT_RECALL_MAX_INJECTED_CHARS),
-      advanced: true,
-      help: "Maximum total characters for auto-recall memory injection. Complete memories that do not fit are skipped, not truncated.",
-    },
-    recallMaxContentChars: {
-      label: "Deprecated Recall Max Content Chars",
-      placeholder: String(DEFAULT_RECALL_MAX_CONTENT_CHARS),
-      advanced: true,
-      help: "Deprecated compatibility option and will be removed in a future release. Auto-recall now keeps individual memories intact and uses recallMaxInjectedChars.",
-    },
-    recallPreferAbstract: {
-      label: "Recall Prefer Abstract",
-      advanced: true,
-      help: "Use memory abstract instead of fetching full content when abstract is available. Reduces token usage.",
-    },
-    recallTokenBudget: {
-      label: "Deprecated Recall Token Budget",
-      placeholder: String(DEFAULT_RECALL_MAX_INJECTED_CHARS),
-      advanced: true,
-      help: "Deprecated compatibility alias and will be removed in a future release. Use recallMaxInjectedChars.",
-    },
-    bypassSessionPatterns: {
-      label: "Bypass Session Patterns",
-      placeholder: "agent:*:cron:**",
-      help: "Completely bypass OpenViking for matching session keys. Use * within one segment and ** across segments.",
-      advanced: true,
-    },
-    commitTokenThreshold: {
-      label: "Commit Token Threshold",
-      placeholder: String(DEFAULT_COMMIT_TOKEN_THRESHOLD),
-      advanced: true,
-      help: "Minimum estimated pending tokens before auto-commit triggers. Set to 0 to commit every turn.",
-    },
-    commitKeepRecentCount: {
-      label: "Commit Keep Recent Count",
-      placeholder: String(DEFAULT_COMMIT_KEEP_RECENT_COUNT),
-      advanced: true,
-      help:
-        "Number of most-recent messages to keep live after an afterTurn commit. " +
-        "Forwarded as keep_recent_count to the server. Compact path always uses 0.",
-    },
-    emitStandardDiagnostics: {
-      label: "Standard diagnostics (diag JSON lines)",
-      advanced: true,
-      help: "When enabled, emit structured openviking: diag {...} lines for assemble and afterTurn. Disable to reduce log noise.",
-    },
-    logFindRequests: {
-      label: "Log find requests",
-      help:
-        "Log tenant routing: POST /api/v1/search/find (query, target_uri) and session POST .../messages + .../commit (sessionId, X-OpenViking-*). Never logs apiKey. " +
-        "Or set env OPENVIKING_LOG_ROUTING=1 or OPENVIKING_DEBUG=1 (no JSON edit).",
-      advanced: true,
-    },
+    baseUrl: { label: "OpenViking Base URL", placeholder: DEFAULT_BASE_URL },
+    apiKey: { label: "OpenViking API Key", sensitive: true, placeholder: "${OPENVIKING_API_KEY}" },
+    peer_role: { label: "Memory Scope", placeholder: "sender",
+      help: '"sender" (default) isolates each sender; "none" shares user memory; "assistant" scopes recall and capture to the agent.' },
+    peer_prefix: { label: "Peer Prefix", help: "Only used when Memory Scope is assistant. Prefix added to the peer id derived from the OpenClaw agent id." },
   },
 };
+
+/** OpenClaw owns settings and credentials; do not load ovcli.conf or workspace layers. */
+export function toFlowConfig(parsed: ParsedMemoryOpenVikingConfig, stateDir?: string) {
+  const { settings } = resolveKnobs({ harness: "openclaw", env: {} });
+  const root = join(expandHomeDir(stateDir || getEnv("OPENCLAW_STATE_DIR") || join(homedir(), ".openclaw")), "openviking");
+  const clientVersion = readPluginVersion();
+  const { notices: _notices, ...active } = parsed;
+  return {
+    ...settings,
+    ...active,
+    harness: "openclaw",
+    enabled: true,
+    configured: Boolean(parsed.baseUrl),
+    clientVersion,
+    userAgent: buildUserAgent("openclaw", clientVersion),
+    account: parsed.accountId,
+    user: parsed.userId,
+    sendIdentityHeaders: !parsed.apiKey || Boolean(parsed.accountId || parsed.userId),
+    extraHeaders: parsed.headers,
+    scoreThreshold: parsed.recallScoreThreshold,
+    recallTimeoutMs: parsed.autoRecallTimeoutMs,
+    recallPeerScope: "actor",
+    recallLimitConfigured: true,
+    recallRewrite: parsed.recallCompress,
+    recallCompressTimeoutMs: Math.max(1000, parsed.autoRecallTimeoutMs - 10000),
+    captureAssistantTurns: true,
+    captureToolResults: true,
+    captureTimeoutMs: Math.max(30000, parsed.timeoutMs * 2),
+    hookStateDir: join(root, "hook-state"),
+    pendingDir: join(root, "pending"),
+    stateDir: join(root, "state"),
+    debug: parsed.emitStandardDiagnostics || /^(1|true|yes)$/i.test(getEnv("OPENVIKING_DEBUG") || ""),
+    debugLogPath: join(root, "debug.log"),
+  };
+}

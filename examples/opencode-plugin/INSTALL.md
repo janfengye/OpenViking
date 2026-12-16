@@ -2,18 +2,20 @@
 
 This plugin adds one unified OpenViking plugin for OpenCode:
 
-- Semantic retrieval for external repositories
-- Long-term memory, session synchronization, lifecycle commit, and automatic recall
+- OpenViking MCP tools for memory, resources, and code context
+- Persistent context, session synchronization, lifecycle commit, and automatic recall
 
-The older split examples remain available for now and will be deprecated in a future update. This plugin does not install `skills/openviking/SKILL.md`, and it does not require the agent to use the `ov` command. The capabilities from the former skill are exposed as OpenCode tools here.
+This is the only OpenCode plugin example maintained in this repository. It does not require the agent to use the `ov` command. Model tools are provided by the same stdio MCP proxy used by the other OpenViking plugins.
+
+User guide: [OpenCode](../../docs/en/agent-integrations/10-opencode.md). Shared behaviour (capture and commits, recall, session-start context, offline retries, subagents, compaction): [capability reference](../../docs/en/agent-integrations/16-capability-reference.md). OpenCode 1.x is not supported: the plugin writes one line saying so to its log and does nothing.
 
 ## Prerequisites
 
 Prepare the following first:
 
-- OpenCode
+- OpenCode 2.0.15+
 - OpenViking HTTP Server
-- Node.js / npm, used to install plugin dependencies
+- Node.js 18+
 - A valid OpenViking API key if authentication is enabled on the server
 
 Start OpenViking first:
@@ -28,19 +30,35 @@ Check the service:
 curl http://localhost:1933/health
 ```
 
-## Installation Method 1: Published Package
+## Installation Method 1: One-line Installer (Recommended)
 
-Normal users are recommended to enable it through OpenCode's package plugin mechanism:
+OpenCode shares the unified installer with the other OpenViking plugins. It asks which harnesses to install and for your OpenViking credentials:
+
+```bash
+curl -fsSL https://openviking.ai/install | bash
+```
+
+On Windows (Beta), in PowerShell:
+
+```powershell
+irm https://openviking.ai/install.ps1 | iex
+```
+
+The installer copies the plugin into `~/.config/opencode/plugins/` as a local file plugin, writes the `openviking` MCP server entry into `~/.config/opencode/opencode.json`, and configures `~/.openviking/ovcli.conf`.
+
+## Installation Method 2: Published Package
+
+To enable it through OpenCode's package plugin mechanism instead:
 
 ```json
 {
-  "plugin": ["openviking-opencode-plugin"]
+  "plugin": ["@openviking/opencode-plugin"]
 }
 ```
 
-Use the final published package name if it changes before release.
+OpenCode v2 normalizes it to the native `plugins` form at load time, so no manual config migration is required.
 
-## Installation Method 2: Source Install
+## Installation Method 3: Source Install
 
 Use this method for development, debugging, or PR testing. OpenCode's recommended plugin directory is:
 
@@ -51,66 +69,60 @@ Use this method for development, debugging, or PR testing. OpenCode's recommende
 Run the following commands from the repository root:
 
 ```bash
+node examples/memory-plugin-shared/sync.mjs
 mkdir -p ~/.config/opencode/plugins/openviking
-cp examples/opencode-plugin/wrappers/openviking.mjs ~/.config/opencode/plugins/openviking.mjs
+cp examples/opencode-plugin/wrappers/openviking.js ~/.config/opencode/plugins/openviking.js
 cp examples/opencode-plugin/index.mjs examples/opencode-plugin/package.json ~/.config/opencode/plugins/openviking/
 cp -r examples/opencode-plugin/lib ~/.config/opencode/plugins/openviking/
-cd ~/.config/opencode/plugins/openviking
-npm install
+cp -r examples/opencode-plugin/servers ~/.config/opencode/plugins/openviking/
 ```
+
+`sync.mjs` generates `lib/shared/`, the shared modules the plugin and its MCP proxy import. That directory is not in git, so run it before copying, and again after every `git pull`.
 
 After installation, the layout should look like this:
 
 ```text
 ~/.config/opencode/plugins/
-├── openviking.mjs
+├── openviking.js
 └── openviking/
     ├── index.mjs
+    ├── host.mjs
     ├── package.json
     ├── lib/
-    └── node_modules/
+    └── servers/
 ```
 
-The top-level `openviking.mjs` forwards the first-level `.mjs` entry that OpenCode can discover to the actual plugin directory:
+The top-level `openviking.js` forwards the first-level `.js` entry that OpenCode can discover to the actual plugin directory:
 
 ```js
 export { OpenVikingPlugin, default } from "./openviking/index.mjs"
 ```
 
-This wrapper is only for source installs with the directory layout shown above. npm package installs load `index.mjs` directly through `package.json`.
+This wrapper is only for source installs with the directory layout shown above. npm package installs load `index.mjs` directly through `package.json`. Use the `.js` wrapper for source installs; OpenCode's local plugin scanner discovers JavaScript/TypeScript plugin files.
 
 If you install through an npm package, you can also use `examples/opencode-plugin` as a normal OpenCode plugin package.
 
 ## Configuration
 
-Create the user-level configuration file:
-
-```bash
-~/.config/opencode/openviking-config.json
-```
-
-Example configuration:
+Settings live in the shared client configuration file `~/.openviking/ovcli.conf`, in the shared `plugin` section or in the `plugin.opencode` override (which wins for OpenCode):
 
 ```json
 {
-  "endpoint": "http://localhost:1933",
-  "apiKey": "",
-  "account": "",
-  "user": "",
-  "agentId": "",
-  "enabled": true,
-  "timeoutMs": 30000,
-  "repoContext": { "enabled": true, "cacheTtlMs": 60000 },
-  "autoRecall": {
-    "enabled": true,
-    "limit": 6,
-    "scoreThreshold": 0.15,
-    "maxContentChars": 500,
-    "preferAbstract": true,
-    "tokenBudget": 2000
+  "url": "http://127.0.0.1:1933",
+  "api_key": "your-api-key-here",
+  "plugin": {
+    "opencode": {
+      "enabled": true,
+      "mcpEnabled": true,
+      "timeoutMs": 30000,
+      "repoContext": true,
+      "repoContextCacheTtlMs": 60000
+    }
   }
 }
 ```
+
+`repoContext` injects indexed `viking://resources/` repositories into the system prompt; `dataDir` moves the runtime files. Every other setting, the resolution order, identity headers and peers are described in [client configuration](../../docs/en/configuration/02-client.md).
 
 It is recommended to provide the API key through an environment variable instead of writing it into the configuration file:
 
@@ -118,38 +130,64 @@ It is recommended to provide the API key through an environment variable instead
 export OPENVIKING_API_KEY="your-api-key-here"
 ```
 
-`apiKey` is sent as `X-API-Key`. `account`, `user`, and `agentId` are sent as `X-OpenViking-Account`, `X-OpenViking-User`, and `X-OpenViking-Agent`, respectively. If multi-tenant authentication is enabled on the OpenViking server, tenant-scoped APIs usually require `account` and `user` to be configured.
+`OPENVIKING_API_KEY`, `OPENVIKING_ACCOUNT`, `OPENVIKING_USER`, and `OPENVIKING_PEER_ID` take precedence over the corresponding values in `ovcli.conf`. For advanced setups, use `OPENVIKING_CLI_CONFIG_FILE` to point to an `ovcli.conf` at another path.
 
-`OPENVIKING_API_KEY`, `OPENVIKING_ACCOUNT`, `OPENVIKING_USER`, and `OPENVIKING_AGENT_ID` take precedence over the corresponding values in `openviking-config.json`.
+### Hook-only mode
 
-For advanced setups, use `OPENVIKING_PLUGIN_CONFIG` to point to another configuration file path.
+If another MCP server already exposes OpenViking, set the bundled MCP registration to `false` while keeping this plugin's lifecycle hooks active:
 
-## Available Tools
+```json
+{
+  "plugin": {
+    "opencode": { "mcpEnabled": false }
+  }
+}
+```
 
-The plugin exposes the following tools through the OpenCode `tool` hook:
+Repository context, automatic recall, message capture, and lifecycle commits remain enabled. This does not add or overwrite OpenCode's `mcp.openviking` entry.
 
-- `memsearch`: semantic retrieval across memories, resources, and skills
-- `memread`: read a specific `viking://` URI
-- `membrowse`: browse the OpenViking filesystem
-- `memcommit`: commit the current session and trigger memory extraction
-- `memgrep`: exact text or pattern search, replacing the former `ov grep` use case
-- `memglob`: file glob enumeration, replacing the former `ov glob` use case
-- `memadd`: add a remote URL or local file resource, replacing common `ov add-resource` scenarios
-- `memremove`: remove resources, replacing `ov rm`
-- `memqueue`: inspect the processing queue, replacing `ov observer queue`
+## Verify
 
-Usage guidance:
+Restart OpenCode after changing plugin or OpenViking configuration.
 
-- Use `memsearch` for conceptual questions.
-- Use `memgrep` for exact symbols, function names, class names, or error strings.
-- Use `memglob` to enumerate files.
-- Use `memread` to read content.
-- Use `membrowse` to explore directory structure.
-- Before deleting anything, obtain explicit user confirmation first; then call `memremove` with `confirm: true`.
+In a new OpenCode session, ask the agent to browse OpenViking context or search for a known indexed resource. The plugin should expose the OpenViking MCP server, with tools namespaced by OpenCode as `openviking_*`:
 
-## Local Files with `memadd`
+- `openviking_search`, `openviking_find`
+- `openviking_read`, `openviking_download`, `openviking_list`, `openviking_tree`, `openviking_grep`, `openviking_glob`
+- `openviking_remember`, `openviking_write`, `openviking_edit`, `openviking_add_resource`, `openviking_add_skill`
+- `openviking_rm`, `openviking_mv`
 
-`memadd` supports three input types:
+Use the tools advertised by `tools/list`. Older servers may offer `openviking_forget` instead of `openviking_rm`. Verify the connection with a read-only tool such as `openviking_list`.
+
+If anything looks wrong, run the doctor. It checks the plugin install, the client configuration, and the server connection, and lists a fix for every problem it finds; the npm package ships the same script under `scripts/`, and the `ov-memory-doctor` skill runs it from inside a session:
+
+```bash
+node ~/.config/opencode/plugins/openviking/scripts/ov-memory-doctor.mjs
+```
+
+The runtime files hold the plugin's log and session state:
+
+```bash
+ls ~/.config/opencode/openviking/
+tail -n 100 ~/.config/opencode/openviking/openviking-memory.log
+```
+
+For a local server, also confirm OpenViking is reachable:
+
+```bash
+curl http://localhost:1933/health
+```
+
+## Available MCP Tools
+
+The plugin registers OpenViking's stdio MCP proxy through OpenCode config. The server's real `tools/list` response is the source of truth; OpenCode namespaces the tools as `openviking_*`.
+
+- If an agent tries to use OpenCode's local `read`, `glob`, or `grep` tools on a `viking://` URI, the plugin blocks that call and points it to the MCP tools.
+- A `bash` command that contains a `viking://` URI still runs; the plugin appends a notice pointing to the MCP tools to its output, which the agent can ignore when the URI is intentional.
+
+## Local Files with `openviking_add_resource`
+
+`openviking_add_resource` supports three input types:
 
 - Remote `http(s)` URL: directly calls `/api/v1/resources`
 - Local file path: first calls `/api/v1/resources/temp_upload`, then adds the resource using the returned `temp_file_id`
@@ -158,9 +196,9 @@ Usage guidance:
 Relative paths are resolved against the current OpenCode project directory. Examples:
 
 ```text
-memadd path="https://example.com/spec.md" to="viking://resources/spec"
-memadd path="./docs/notes.md" parent="viking://resources/"
-memadd path="file:///home/alice/project/notes.md" reason="project notes"
+openviking_add_resource(path="https://example.com/spec.md", to="viking://resources/spec")
+openviking_add_resource(path="./docs/notes.md", to="viking://resources/notes.md")
+openviking_add_resource(path="file:///home/alice/project/notes.md", description="project notes")
 ```
 
 Automatic zip upload for local directories is not supported yet. Passing a directory will return a clear error.
@@ -176,8 +214,19 @@ By default, the plugin writes runtime files to:
 Possible files include:
 
 - `openviking-memory.log`
-- `openviking-session-map.json`
+- `openviking-session-state.json`
 
-You can change this directory with `runtime.dataDir` in the configuration.
+You can change this directory with `dataDir` in `plugin.opencode`.
 
 These are local runtime files and should not be committed to the repository.
+
+## Troubleshooting
+
+| Issue | What to check |
+|-------|---------------|
+| Plugin does not load | For package installs, confirm `~/.config/opencode/opencode.json` contains `@openviking/opencode-plugin`; for source installs, confirm `~/.config/opencode/plugins/openviking.js` exists |
+| Load fails with a missing `lib/shared/*.mjs` module | The source copy was made without running `sync.mjs` first. Run `node examples/memory-plugin-shared/sync.mjs` from the repository root and copy `lib/` again |
+| MCP tools call the wrong server | Check `~/.openviking/ovcli.conf`, or set `OPENVIKING_*` env vars / `OPENVIKING_CLI_CONFIG_FILE` to the intended config path |
+| 401 / 403 from OpenViking | Verify `OPENVIKING_API_KEY`; for trusted-mode deployments, also verify `OPENVIKING_ACCOUNT` and `OPENVIKING_USER` |
+| Recall is empty | Confirm OpenViking has indexed memories/resources and `autoRecall` is `true` |
+| Local `openviking_add_resource` fails | Pass a file path, not a directory; local directories are not uploaded automatically yet |

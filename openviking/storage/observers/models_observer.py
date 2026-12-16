@@ -48,6 +48,38 @@ class ModelsObserver(BaseObserver):
         """
         return self._format_status_as_table()
 
+    def get_status_json(self) -> dict:
+        """Return model usage data as structured JSON."""
+        vlm = []
+        embedding = []
+        rerank = []
+
+        if self._vlm_instance:
+            try:
+                vlm = self._get_vlm_usage() or self._get_configured_vlm() or []
+            except Exception as e:
+                logger.info("Error getting VLM usage: %s", type(e).__name__)
+                vlm = self._get_configured_vlm() or []
+
+        if self._embedding_instance:
+            try:
+                embedding = self._get_embedding_usage() or self._get_configured_embedding() or []
+            except Exception as e:
+                logger.info("Error getting Embedding usage: %s", type(e).__name__)
+                embedding = self._get_configured_embedding() or []
+
+        if self._rerank_instance:
+            try:
+                rerank = self._get_rerank_usage() or []
+            except Exception as e:
+                logger.info("Error getting Rerank usage: %s", type(e).__name__)
+
+        return {
+            "vlm": vlm,
+            "embedding": embedding,
+            "rerank": rerank,
+        }
+
     def _format_status_as_table(self) -> str:
         """
         Format token usage status as a table using tabulate.
@@ -61,21 +93,27 @@ class ModelsObserver(BaseObserver):
 
         # VLM section
         if self._vlm_instance:
+            vlm_data = None
             try:
                 vlm_data = self._get_vlm_usage()
-                if vlm_data:
-                    sections.append(("VLM", vlm_data))
             except Exception as e:
-                logger.warning(f"Error getting VLM usage: {e}")
+                logger.info("Error getting VLM usage: %s", type(e).__name__)
+            if not vlm_data:
+                vlm_data = self._get_configured_vlm()
+            if vlm_data:
+                sections.append(("VLM", vlm_data))
 
         # Embedding section
         if self._embedding_instance:
+            embedding_data = None
             try:
                 embedding_data = self._get_embedding_usage()
-                if embedding_data:
-                    sections.append(("Embedding", embedding_data))
             except Exception as e:
-                logger.warning(f"Error getting Embedding usage: {e}")
+                logger.info("Error getting Embedding usage: %s", type(e).__name__)
+            if not embedding_data:
+                embedding_data = self._get_configured_embedding()
+            if embedding_data:
+                sections.append(("Embedding", embedding_data))
 
         # Rerank section
         if self._rerank_instance:
@@ -84,7 +122,7 @@ class ModelsObserver(BaseObserver):
                 if rerank_data:
                     sections.append(("Rerank", rerank_data))
             except Exception as e:
-                logger.warning(f"Error getting Rerank usage: {e}")
+                logger.info("Error getting Rerank usage: %s", type(e).__name__)
 
         if not sections:
             return "No model usage data available."
@@ -125,6 +163,20 @@ class ModelsObserver(BaseObserver):
 
         return data
 
+    def _get_configured_vlm(self) -> Optional[list]:
+        """Return configured VLM identity when usage data is unavailable."""
+        model = getattr(self._vlm_instance, "model", None)
+        if not model:
+            return None
+
+        return [
+            {
+                "Model": model,
+                "Provider": getattr(self._vlm_instance, "provider", None) or "unknown",
+                "Status": "configured",
+            }
+        ]
+
     def _get_embedding_usage(self) -> Optional[list]:
         """Get Embedding token usage data."""
         if not self._embedding_instance:
@@ -156,6 +208,21 @@ class ModelsObserver(BaseObserver):
                 )
 
         return data
+
+    def _get_configured_embedding(self) -> Optional[list]:
+        """Return configured Embedding identity when usage data is unavailable."""
+        configured_models = getattr(self._embedding_instance, "configured_models", ())
+        if not configured_models:
+            return None
+
+        return [
+            {
+                "Model": model,
+                "Provider": provider or "unknown",
+                "Status": "configured",
+            }
+            for model, provider in configured_models
+        ]
 
     def _get_rerank_usage(self) -> Optional[list]:
         """Get Rerank token usage data."""

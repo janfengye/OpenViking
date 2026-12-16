@@ -22,6 +22,9 @@ class ICollection(ABC):
     def __init__(self):
         pass
 
+    def search_item_groups(self, index_name: str, **options: Any) -> Any:
+        raise NotImplementedError("This collection does not support Item search")
+
     @abstractmethod
     def update(self, fields: Optional[Dict[str, Any]] = None, description: Optional[str] = None):
         raise NotImplementedError
@@ -37,6 +40,12 @@ class ICollection(ABC):
     @abstractmethod
     def drop(self):
         raise NotImplementedError
+
+    def begin_bulk_ingest(self) -> None:
+        """Suspend optional derived-index maintenance across a bulk write scope."""
+
+    def end_bulk_ingest(self) -> None:
+        """Resume optional derived-index maintenance after a bulk write scope."""
 
     @abstractmethod
     def create_index(self, index_name: str, meta_data: Dict[str, Any]) -> IIndex:
@@ -60,6 +69,8 @@ class ICollection(ABC):
         filters: Optional[Dict[str, Any]] = None,
         sparse_vector: Optional[Dict[str, float]] = None,
         output_fields: Optional[List[str]] = None,
+        advance: Optional[Dict[str, Any]] = None,
+        return_detail_info: bool = False,
     ) -> SearchResult:
         raise NotImplementedError
 
@@ -73,6 +84,11 @@ class ICollection(ABC):
         offset: int = 0,
         filters: Optional[Dict[str, Any]] = None,
         output_fields: Optional[List[str]] = None,
+        mode: Optional[str] = None,
+        fields: Optional[List[str]] = None,
+        bm25_k1: Optional[float] = None,
+        bm25_b: Optional[float] = None,
+        advance: Optional[Dict[str, Any]] = None,
     ) -> SearchResult:
         raise NotImplementedError
 
@@ -110,6 +126,7 @@ class ICollection(ABC):
         offset: int = 0,
         filters: Optional[Dict[str, Any]] = None,
         output_fields: Optional[List[str]] = None,
+        advance: Optional[Dict[str, Any]] = None,
     ) -> SearchResult:
         raise NotImplementedError
 
@@ -130,7 +147,7 @@ class ICollection(ABC):
     def update_index(
         self,
         index_name: str,
-        scalar_index: Optional[Dict[str, Any]] = None,
+        scalar_index: Optional[List[str]] = None,
         description: Optional[str] = None,
     ):
         raise NotImplementedError
@@ -149,6 +166,18 @@ class ICollection(ABC):
 
     @abstractmethod
     def upsert_data(self, data_list: List[Dict[str, Any]], ttl=0):
+        raise NotImplementedError
+
+    def prepare_upsert_data(self, data_list: List[Dict[str, Any]]) -> Any:
+        """Optional preparation hook for collections with deferred SQL writes."""
+        raise NotImplementedError("Collection does not support prepared upserts")
+
+    def upsert_prepared_data(self, prepared: Any, fields: Optional[Dict[str, Any]] = None) -> Any:
+        """Optional commit hook paired with prepare_upsert_data."""
+        raise NotImplementedError("Collection does not support prepared upserts")
+
+    @abstractmethod
+    def update_data(self, data_list: List[Dict[str, Any]]):
         raise NotImplementedError
 
     @abstractmethod
@@ -209,14 +238,10 @@ class Collection:
         )
         self.__collection: Optional[ICollection] = collection
 
-    def __del__(self):
-        """
-        Destructor method that cleans up the underlying ICollection instance.
-        Closes the collection connection and sets the reference to None to free resources.
-        """
-        if self.__collection:
-            self.__collection.close()
-            self.__collection = None
+    def search_item_groups(self, index_name: str, **kwargs: Any) -> Any:
+        if self.__collection is None:
+            raise RuntimeError("Collection is closed")
+        return self.__collection.search_item_groups(index_name, **kwargs)
 
     def update(self, fields: Optional[Dict[str, Any]] = None, description: Optional[str] = None):
         """
@@ -240,7 +265,23 @@ class Collection:
             raise RuntimeError("Collection is closed")
         return self.__collection.drop()
 
-    def get_meta_data(self) -> Dict[str, Any]:
+    def begin_bulk_ingest(self) -> None:
+        """Coalesce derived-index maintenance across multiple write calls.
+
+        This is a maintenance hint, not a transaction or atomicity boundary.
+        Backends that do not maintain derived indexes may treat it as a no-op.
+        """
+        if self.__collection is None:
+            raise RuntimeError("Collection is closed")
+        self.__collection.begin_bulk_ingest()
+
+    def end_bulk_ingest(self) -> None:
+        """End a matching :meth:`begin_bulk_ingest` scope."""
+        if self.__collection is None:
+            raise RuntimeError("Collection is closed")
+        self.__collection.end_bulk_ingest()
+
+    def get_meta_data(self, *, raise_on_error: bool = False) -> Dict[str, Any]:
         """
         Retrieve the full metadata of the collection.
 
@@ -250,6 +291,8 @@ class Collection:
         """
         if self.__collection is None:
             raise RuntimeError("Collection is closed")
+        if raise_on_error:
+            return self.__collection.get_meta_data(raise_on_error=True)
         return self.__collection.get_meta_data()
 
     def get_meta(self) -> Dict[str, Any]:
@@ -316,6 +359,8 @@ class Collection:
         filters: Optional[Dict[str, Any]] = None,
         sparse_vector: Optional[Dict[str, float]] = None,
         output_fields: Optional[List[str]] = None,
+        advance: Optional[Dict[str, Any]] = None,
+        return_detail_info: bool = False,
     ):
         """Perform vector similarity search on the specified index.
 
@@ -335,8 +380,20 @@ class Collection:
         """
         if self.__collection is None:
             raise RuntimeError("Collection is closed")
+        detail_options: Dict[str, Any] = {}
+        if advance is not None:
+            detail_options["advance"] = advance
+        if return_detail_info:
+            detail_options["return_detail_info"] = True
         return self.__collection.search_by_vector(
-            index_name, dense_vector, limit, offset, filters, sparse_vector, output_fields
+            index_name,
+            dense_vector,
+            limit,
+            offset,
+            filters,
+            sparse_vector,
+            output_fields,
+            **detail_options,
         )
 
     def search_by_keywords(
@@ -348,6 +405,11 @@ class Collection:
         offset: int = 0,
         filters: Optional[Dict[str, Any]] = None,
         output_fields: Optional[List[str]] = None,
+        mode: Optional[str] = None,
+        fields: Optional[List[str]] = None,
+        bm25_k1: Optional[float] = None,
+        bm25_b: Optional[float] = None,
+        advance: Optional[Dict[str, Any]] = None,
     ):
         """Search by keywords or query string using vectorization.
 
@@ -360,6 +422,9 @@ class Collection:
             filters (Optional[Dict[str, Any]]): Query filters to narrow down results. Defaults to None.
             output_fields (Optional[List[str]]): List of field names to include in results.
                 If None, returns all fields. Defaults to None.
+            bm25_k1 (Optional[float]): BM25 k1 parameter. Defaults to None (engine default).
+            bm25_b (Optional[float]): BM25 b parameter. Defaults to None (engine default).
+            advance (Optional[Dict[str, Any]]): Advanced engine options. Defaults to None.
 
         Returns:
             SearchResult: Search results containing matching documents with scores and field values.
@@ -371,7 +436,18 @@ class Collection:
         if self.__collection is None:
             raise RuntimeError("Collection is closed")
         return self.__collection.search_by_keywords(
-            index_name, keywords, query, limit, offset, filters, output_fields
+            index_name=index_name,
+            keywords=keywords,
+            query=query,
+            mode=mode,
+            fields=fields,
+            limit=limit,
+            offset=offset,
+            filters=filters,
+            output_fields=output_fields,
+            bm25_k1=bm25_k1,
+            bm25_b=bm25_b,
+            advance=advance,
         )
 
     def search_by_id(
@@ -449,6 +525,7 @@ class Collection:
         offset: int = 0,
         filters: Optional[Dict[str, Any]] = None,
         output_fields: Optional[List[str]] = None,
+        advance: Optional[Dict[str, Any]] = None,
     ):
         """Retrieve random documents from the index.
 
@@ -468,7 +545,14 @@ class Collection:
         """
         if self.__collection is None:
             raise RuntimeError("Collection is closed")
-        return self.__collection.search_by_random(index_name, limit, offset, filters, output_fields)
+        return self.__collection.search_by_random(
+            index_name=index_name,
+            limit=limit,
+            offset=offset,
+            filters=filters,
+            output_fields=output_fields,
+            advance=advance,
+        )
 
     def search_by_scalar(
         self,
@@ -509,7 +593,7 @@ class Collection:
     def update_index(
         self,
         index_name: str,
-        scalar_index: Optional[Dict[str, Any]] = None,
+        scalar_index: Optional[List[str]] = None,
         description: Optional[str] = None,
     ):
         """
@@ -517,7 +601,7 @@ class Collection:
 
         Args:
             index_name (str): Name of the index to update.
-            scalar_index (Optional[Dict[str, Any]]): Updated configuration for scalar indexes.
+            scalar_index (Optional[List[str]]): Complete list of scalar-indexed fields.
                 Defaults to None.
             description (Optional[str]): New description for the index. Defaults to None.
         """
@@ -562,6 +646,18 @@ class Collection:
             raise RuntimeError("Collection is closed")
         return self.__collection.drop_index(index_name)
 
+    def prepare_upsert_data(self, data_list: List[Dict[str, Any]]) -> Any:
+        """Prepare a write on collections supporting deferred SQL commits."""
+        if self.__collection is None:
+            raise RuntimeError("Collection is closed")
+        return self.__collection.prepare_upsert_data(data_list)
+
+    def upsert_prepared_data(self, prepared: Any, fields: Dict[str, Any]) -> Any:
+        """Commit a prepared SQL write with freshly resolved ACL fields."""
+        if self.__collection is None:
+            raise RuntimeError("Collection is closed")
+        return self.__collection.upsert_prepared_data(prepared, fields)
+
     def upsert_data(self, data_list: List[Dict[str, Any]], ttl: Optional[int] = 0) -> Any:
         """
         Insert new data into the collection or update existing data (based on primary key).
@@ -579,12 +675,30 @@ class Collection:
             raise RuntimeError("Collection is closed")
         return self.__collection.upsert_data(data_list, ttl)
 
-    def fetch_data(self, primary_keys: List[Any]) -> List[Dict[str, Any]]:
+    def update_data(self, data_list: List[Dict[str, Any]]) -> Any:
+        """
+        Update existing data in the collection using only explicitly provided fields.
+
+        Args:
+            data_list (List[Dict[str, Any]]): List of partial data documents to update.
+                Each document must contain the primary key.
+
+        Returns:
+            Any: Implementation-specific result for the updated records.
+        """
+        if self.__collection is None:
+            raise RuntimeError("Collection is closed")
+        return self.__collection.update_data(data_list)
+
+    def fetch_data(
+        self, primary_keys: List[Any], output_fields: Optional[List[str]] = None
+    ) -> List[Dict[str, Any]]:
         """
         Retrieve data documents from the collection using their primary keys.
 
         Args:
             primary_keys (List[Any]): List of primary key values corresponding to the documents to fetch.
+            output_fields (Optional[List[str]]): Optional subset of fields to return when supported.
 
         Returns:
             List[Dict[str, Any]]: List of retrieved documents (in the same order as input primary keys).
@@ -592,6 +706,8 @@ class Collection:
         """
         if self.__collection is None:
             raise RuntimeError("Collection is closed")
+        if output_fields is not None:
+            return self.__collection.fetch_data(primary_keys, output_fields=output_fields)
         return self.__collection.fetch_data(primary_keys)
 
     def delete_data(self, primary_keys: List[Any]):
@@ -641,7 +757,7 @@ class Collection:
     def close(self):
         """
         Close the connection to the collection and release associated resources.
-        Should be called explicitly when the collection is no longer needed (in addition to destructor).
+        The owner must call this before releasing the collection or reopening its path.
         """
         if self.__collection:
             self.__collection.close()

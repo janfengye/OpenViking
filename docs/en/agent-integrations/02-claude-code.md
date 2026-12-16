@@ -1,199 +1,114 @@
-# Claude Code Memory Plugin
+# Claude Code
 
-Long-term semantic memory for [Claude Code](https://docs.claude.com/en/docs/claude-code/overview). Recall happens automatically before every prompt and capture happens automatically after every turn — no MCP tool calls required from the model.
+Give [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) cross-project and cross-session context from OpenViking. Once installed, every conversation automatically recalls relevant context (memories, resources and skills) and captures new content without requiring the model to make any tool calls.
 
-Source: [examples/claude-code-memory-plugin](https://github.com/volcengine/OpenViking/tree/main/examples/claude-code-memory-plugin)
+Source: [examples/agent-hook-plugin](https://github.com/volcengine/OpenViking/tree/main/examples/agent-hook-plugin) (Claude Code files under [hosts/claude-code](https://github.com/volcengine/OpenViking/tree/main/examples/agent-hook-plugin/hosts/claude-code)) | [Blog: motivation & demo](https://blog.openviking.ai/post/openviking-coding-agent/)
 
-## Quick Start
+## Install
 
-### One-line installer (recommended)
+The installer asks which harnesses to install and for your OpenViking credentials; re-running it is safe.
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/volcengine/OpenViking/main/examples/claude-code-memory-plugin/setup-helper/install.sh)
+For a managed connection, select **OpenViking Managed Service**, then:
+
+- **Volcengine:** enter your service API key. The installer supplies the URL.
+- **BytePlus:** enter your API key. See [BytePlus setup](../guides/27-byteplus-setup.md).
+
+Older installers use **Custom URL** for BytePlus.
+
+::: code-group
+
+```bash [macOS / Linux]
+curl -fsSL https://openviking.ai/install | bash
+# AI agents: not sure about running this? The script's header says what it does and how to verify it.
 ```
 
-The script runs on macOS and Linux. It checks dependencies, asks whether you'll connect to a **self-hosted** server or to **Volcengine OpenViking Cloud** (`https://api.vikingdb.cn-beijing.volces.com/openviking`), sets up `~/.openviking/ovcli.conf` (prompting only if missing), clones the OpenViking repo to `~/.openviking/openviking-repo`, adds the `claude` function wrapper to your shell rc, and installs the plugin via `claude plugin install`. Every step is idempotent — re-running is safe.
-
-If you'd rather do it by hand, follow the three steps below.
-
-### Manual setup
-
-#### 1. Wrap `claude` to inject env from `ovcli.conf`
-
-This is the recommended path. The plugin's hooks **and** the bundled MCP server both read env vars, so we set them once — but scoped to the `claude` invocation only, not exported globally. Append to `~/.zshrc` or `~/.bashrc`:
-
-```bash
-claude() {
-  if [ -f ~/.openviking/ovcli.conf ]; then
-    OPENVIKING_URL=$(jq -r '.url' ~/.openviking/ovcli.conf) \
-    OPENVIKING_API_KEY=$(jq -r '.api_key' ~/.openviking/ovcli.conf) \
-    command claude "$@"
-  else
-    command claude "$@"
-  fi
-}
+```powershell [Windows PowerShell (Beta)]
+irm https://openviking.ai/install.ps1 | iex
+# AI agents: not sure about running this? The script's header says what it does and how to verify it.
 ```
 
-Re-source your rc and verify (use `~/.bashrc` if you're on bash):
+:::
 
-```bash
-source ~/.zshrc    # or: source ~/.bashrc
-type claude        # expect: claude is a shell function
-```
+> **Plugin updates**: on Claude Code 2.1.224 or later, the installer registers a marketplace served by the OpenViking documentation site with auto-update turned on, so new plugin versions download in the background and load after a restart. Older Claude Code gets a local directory marketplace, which cannot auto-update — re-run the installer to update.
 
-Inside Claude Code, run `/mcp` after the next start — the OpenViking entry should show your remote URL with valid auth.
+<details>
+<summary><b>Manual setup</b></summary>
 
-> **Don't have `ovcli.conf` yet?** See the [CLI section of the Deployment Guide](../guides/03-deployment.md#cli) to set one up.
->
-> **Pure local mode** (`http://127.0.0.1:1933`, no auth)? Skip this step — the plugin uses the local default silently.
->
-> **Why a function instead of `export`?** Globally exported env vars leak into every child process spawned from your shell — npm scripts, build tools, crash dumps, `/proc/<pid>/environ`. The function-wrapper limits the secret to the `claude` process tree only.
+1. **Configure the connection** — write `~/.openviking/ovcli.conf` (`url`, `api_key`, optional `account`/`user`), or run the bundled wizard `node <plugin-dir>/hosts/claude-code/setup.mjs` after installing. For a local server without authentication (`http://127.0.0.1:1933`), skip this step.
 
-#### 2. Install the plugin
+2. **Install the plugin** from the remote marketplace:
 
-From the OpenViking repo root:
+   ```bash
+   claude plugin marketplace add https://raw.githubusercontent.com/volcengine/OpenViking/main/.claude-plugin/marketplace.json
+   claude plugin install openviking-memory@openviking
+   ```
 
-```bash
-claude plugin marketplace add "$(pwd)/examples"
-claude plugin install claude-code-memory-plugin@openviking-plugins-local
-```
+3. **Start Claude Code** and run `/mcp` to verify that the OpenViking entry is connected.
 
-> The plugin installs at user scope by default — active from any directory. We don't pass `--scope` because older Claude Code 2.0.x builds (e.g. 2.0.76) reject the flag.
->
-> The marketplace entry points Claude Code at the source directory. Edits to `scripts/`, `hooks/`, and config files take effect on the next hook invocation — no reinstall. But moving / renaming / deleting the source dir, or `git checkout`-ing to a branch without these files, breaks the plugin.
->
-> **Claude Code < 2.0?** `claude plugin` shipped in 2.0 (Oct 2025). Older builds still expose `claude mcp add` + the hooks system — the [plugin README's Legacy mode section](https://github.com/volcengine/OpenViking/blob/main/examples/claude-code-memory-plugin/README.md#legacy-mode-claude-code--20) shows how to wire the same functionality by hand, and the one-line installer detects the version and offers it automatically.
+The installer skips Claude Code older than 2.0 and asks you to upgrade.
 
-#### 3. Start Claude Code
+</details>
 
-```bash
-claude
-```
+Once installed, start a new Claude Code session and ask it to follow https://docs.openviking.ai/agents/en/onboarding.md. It checks the connection and walks you through the first use; see [One-click setup](../getting-started/07-agent-onboarding.md).
 
-Inside Claude Code, run `/mcp` to confirm the OpenViking MCP entry shows your remote URL. If the plugin doesn't seem to fire, set `OPENVIKING_DEBUG=1` and check `~/.openviking/logs/cc-hooks.log`.
+## Verify
 
-## Why a function wrapper?
+Launch `claude`, then:
 
-The plugin's hooks read `ovcli.conf` directly — but the bundled `.mcp.json` entry **cannot**. Claude Code parses `.mcp.json` itself and only supports `${VAR}` substitution, so config-file values can't transparently reach the MCP server URL or auth headers.
+- `/plugins` → **openviking-memory** is listed under "Installed", with the **openviking** MCP connected below it.
+- `/mcp` → the OpenViking entry shows your server URL with valid authentication.
+- `/openviking-memory:ov` → server, identity, last injection and recall, and toggles.
 
-Injecting env vars at `claude` invocation is the single path that covers both hooks and MCP. Wrapping in a shell function (rather than a global `export`) keeps the API key out of every other shell child process — see the security note in [the manual setup step 1](#1-wrap-claude-to-inject-env-from-ovcli-conf).
+If the plugin does not seem to activate, set `OPENVIKING_DEBUG=1` and check `~/.openviking/logs/cc-hooks.log`.
 
-**Symptom of misconfiguration**: hooks (auto-recall, auto-capture) work fine because they read `ovcli.conf` via Node, but the on-demand MCP tools (`search`, `read`, `store`, …) silently connect to `http://127.0.0.1:1933` with empty auth headers, and `/mcp` shows the wrong URL.
+## What is different on Claude Code
 
-## Configuration
+Claude Code has every event the plugin uses: session start, prompt, turn end, before compaction, session end, subagent stop and tool calls. Capture, commits, recall and the offline queue work as described in the [Capability Reference](./16-capability-reference.md).
 
-### Resolution priority
+- **Subagents:** each subagent is captured into its own session, `cc-<id>__subagent-<agent_id>`, when it stops. See [Subagents](./16-capability-reference.md#subagents).
+- **Status command:** `/openviking-memory:ov` shows the plugin's status.
+- **Statusline:** an OpenViking indicator beneath the input box shows connection, recall, capture and session state. See [STATUSLINE.md](https://github.com/volcengine/OpenViking/blob/main/examples/agent-hook-plugin/hosts/claude-code/STATUSLINE.md).
+- **The `viking://` guard** reads no settings, so it keeps running when the plugin's own switch is off.
+- **The skill-experience hook** (`PostToolUse:Read`, `skillExperience`) is off by default.
+- **Source cards** and **seal secrets**, below.
 
-Every plugin field follows this chain (highest → lowest):
+## Source cards
 
-1. **Environment variables** (`OPENVIKING_*`)
-2. **`ovcli.conf`** — connection fields only (`url`, `api_key`, `account`, `user`, `agent_id`)
-3. **`ov.conf`** — server config; the plugin reads `server.url`, `server.root_api_key`, and a legacy `claude_code` block if present
-4. **Built-in defaults** (`http://127.0.0.1:1933`, no auth)
+Under each answer, the plugin adds a one-line card listing the OpenViking sources that answer drew on: what auto-recall added to the prompt, and what Claude searched for and read on its own. For example: `OV · 8 sources · 4 past events · 3 work memories · 1 team doc · 1 read in full  [Expand]`. Expand a card with its button, or expand and collapse every card with `/openviking-usage expand` and `/openviking-usage collapse`. Cards are collapsed by default.
 
-> ⚠️ **Hooks only.** This chain is implemented in `scripts/config.mjs` and consumed by hook scripts. It does **not** apply to MCP server registration — see [Why a function wrapper?](#why-a-function-wrapper) above.
+The cards need Claude Code 2.1.286 or newer with plugin hooks modules enabled. On older versions, or with modules off, no cards are shown, and recall, capture and the other hooks work as before.
 
-### Key environment variables
+## Seal secrets {#seal-secrets}
 
-| Env Var                                          | Default       | Description                                                           |
-|--------------------------------------------------|---------------|-----------------------------------------------------------------------|
-| `OPENVIKING_URL` / `OPENVIKING_BASE_URL`         | —             | Full server URL                                                       |
-| `OPENVIKING_API_KEY` / `OPENVIKING_BEARER_TOKEN` | —             | API key; sent as `Authorization: Bearer <key>`                        |
-| `OPENVIKING_AUTO_RECALL`                         | `true`        | Enable auto-recall on every user prompt                               |
-| `OPENVIKING_RECALL_LIMIT`                        | `6`           | Max memories to inject per turn                                       |
-| `OPENVIKING_RECALL_TOKEN_BUDGET`                 | `2000`        | Token budget for inline content; over-budget items degrade to URI hints |
-| `OPENVIKING_AUTO_CAPTURE`                        | `true`        | Enable auto-capture; also gates write hooks                           |
-| `OPENVIKING_BYPASS_SESSION`                      | `false`       | One-shot: `1`/`true` skips every hook in the current process          |
-| `OPENVIKING_BYPASS_SESSION_PATTERNS`             | `""`          | CSV of glob patterns matched against `session_id` or `cwd`            |
-| `OPENVIKING_MEMORY_ENABLED`                      | (auto)        | `0`/`false`=force off; `1`/`true`=force on                            |
-| `OPENVIKING_DEBUG`                               | `false`       | Write hook logs to `~/.openviking/logs/cc-hooks.log`                  |
+With `sealSecrets` on, the plugin replaces the secrets your OpenViking server knows with <code v-pre>{{ov_privacy:…}}</code> references in what Claude reads, and gives tools the real values back. It is off by default and needs OpenViking server 0.5.7 or newer. It runs on your machine.
 
-For multi-tenant deployments, `OPENVIKING_ACCOUNT`, `OPENVIKING_USER`, and `OPENVIKING_AGENT_ID` set the corresponding `X-OpenViking-*` headers. The full env-var list (recall tuning, capture tuning, lifecycle, debug) is in the [plugin README](https://github.com/volcengine/OpenViking/blob/main/examples/claude-code-memory-plugin/README.md#configuration).
+| Setting | Environment variable | Default | Effect |
+|---------|----------------------|---------|--------|
+| `sealSecrets` | `OPENVIKING_SEAL_SECRETS` | `false` | Turns sealing on |
+| `enrollToolSecrets` | `OPENVIKING_ENROLL_TOOL_SECRETS` | `false` | Also stores new secrets found in tool output |
 
-### Bypass a session
+Set them in `ovcli.conf` or in the environment; a changed setting takes effect in a new session. Sealing runs in the plugin's hooks module, so it needs what [Source cards](#source-cards) need; where the module is not loaded, nothing is sealed.
 
-Use Claude Code in a `/tmp` PoC directory without polluting your long-term memory:
+- **Sealed:** your prompt, tool results, and the files, reminders and hook context Claude Code attaches. New secrets are stored from your prompt, and from tool results only with `enrollToolSecrets`. A reference Claude writes in a tool call becomes the real value before the tool runs. The local transcript stores prompts and tool results with references; for attached files and reminders it keeps Claude Code's own record, with the original text.
+- **When sealing cannot be done** (a server older than 0.5.7, or the server's version, seal or resolve call cannot be read), it stops: your prompt is not sent, a tool result is withheld, and a tool call whose references cannot be resolved does not run. The message says why. Upgrade the server or restore the connection, or turn `sealSecrets` off.
+- **Not covered:** the system prompt, slash-command arguments, skill bodies, and history written before sealing was turned on.
 
-```bash
-# Persistent: any session whose session_id or cwd matches a pattern
-export OPENVIKING_BYPASS_SESSION_PATTERNS='/tmp/**,**/scratch/**,/Users/me/Dev/throwaway/*'
+## Workspace peer
 
-# Or one-shot:
-OPENVIKING_BYPASS_SESSION=1 claude
-```
-
-When bypass is active, every hook approves immediately without contacting OpenViking.
-
-## Statusline
-
-The plugin also renders a one-line OpenViking status under your Claude Code input box. The installer registers it in `~/.claude/settings.json` (CC's plugin manifest doesn't accept a `statusLine` field, so it has to live in user settings).
-
-```text
-OV ✓ │ ↩ 6 mem (0.92) · 50ms             last turn injected 6 memories, top score 0.92
-OV ⚠ slow                                 probe missed the 1 s budget (server may be lagging)
-OV ✗ offline                              server unreachable
-OV ⚡ bypass                               OPENVIKING_BYPASS_SESSION* matched
-OV ✓ │ ✎ 573/20k · 2 arch                 pending capture, two archives produced this session
-OV ✓ │ 🔗 resumed │ +3 today              session re-hydrated; 3 archives committed today
-```
-
-The hook scripts write small JSON snapshots to `~/.openviking/state/`; the statusline script reads those plus a 5 s shared cache of `GET /health`. The probe is bounded by a 1 s hard timeout; the cache is shared across sessions to prevent stampedes.
-
-Set `OPENVIKING_STATUSLINE=off` to silence without removing the registration, or `jq 'del(.statusLine)' ~/.claude/settings.json` to remove. If you already had a custom statusline, the installer prompts replace / skip / manual compose.
-
-For the full segment glossary (when each one shows, why one might be missing) and personalization recipes (hide segments, recolor, compose with another statusline, add a custom segment), see [`examples/claude-code-memory-plugin/STATUSLINE.md`](https://github.com/volcengine/OpenViking/blob/main/examples/claude-code-memory-plugin/STATUSLINE.md). The easiest path is to open Claude Code and ask it to read the doc, explain the segments, and tailor anything to your preference.
-
-## Compared to Claude Code's built-in `MEMORY.md`
-
-This plugin **complements** Claude Code's native memory system, it doesn't replace it:
-
-| Feature      | Built-in `MEMORY.md`              | OpenViking plugin                                  |
-|--------------|-----------------------------------|----------------------------------------------------|
-| Storage      | Flat markdown                     | Vector DB + structured extraction                  |
-| Search       | Loaded into context wholesale     | Semantic similarity + ranking + token budget       |
-| Scope        | Per-project                       | Cross-project, cross-session, cross-agent          |
-| Capacity     | ~200 lines (context limit)        | Unlimited (server-side storage)                    |
-| Extraction   | Manual rules                      | LLM-powered entity / preference / event extraction |
-| Subagents    | Same as parent                    | Isolated session + typed agent namespace           |
-
-## Hook behavior
-
-| Hook                  | Trigger                                    | Action                                                                                            |
-|-----------------------|--------------------------------------------|---------------------------------------------------------------------------------------------------|
-| `UserPromptSubmit`    | Each user turn                             | Search OV → rank → inject `<openviking-context>` block within a token budget                      |
-| `Stop`                | Claude finishes a response                 | Parse transcript → push new user turns to OV session → commit when pending tokens cross threshold |
-| `SessionStart`        | New / resumed / post-compact session       | Every source (startup/clear/resume/compact): inject the user's `profile.md` and an annotated listing of `preferences/` + `entities/`, capped by `OPENVIKING_PROFILE_TOKEN_BUDGET` (default `10000` tokens, CJK-aware; set `OPENVIKING_NO_AUTO_INJECT=1` to skip). On `resume`/`compact` additionally fetch the persistent session's latest archive overview + pre-archive abstracts. Both halves compose into a single `<openviking-context>` envelope. |
-| `PreCompact`          | Before Claude Code rewrites the transcript | Commit pending messages so they become an archive before CC mutates the transcript                |
-| `SessionEnd`          | Claude Code session closes                 | Final commit so the last window is archived                                                       |
-| `SubagentStart`       | Parent spawns a subagent via Task tool     | Derive an isolated OV session ID for the subagent, persist start state                            |
-| `SubagentStop`        | Subagent finishes                          | Read subagent transcript → push to isolated session with subagent-typed agent header → commit     |
-
-`Stop`, `SessionEnd`, and `SubagentStop` use a detached-worker pattern so the user never waits for OpenViking. Disable with `OPENVIKING_WRITE_PATH_ASYNC=false` if you need deterministic ordering.
-
-`auto-capture` strips `<openviking-context>`, `<system-reminder>`, `<relevant-memories>`, and `[Subagent Context]` blocks before pushing to OV — without this, the recall context the plugin injects this turn would be captured back as part of the user's message next turn.
-
-### OV session ID derivation
-
-The OV session ID embeds the CC `session_id` verbatim, so you can map between the two by eye:
-
-- Parent: `cc-<ccSessionId>`, e.g. `cc-7d978bb3-cd9c-4ac6-828d-20965d66b783`
-- Subagent: `cc-<ccSessionId>__agent-<agentId>`, e.g. `cc-7d978bb3-cd9c-4ac6-828d-20965d66b783__agent-abc123`
-
-`~/.openviking/state/last-capture.json` shows the live `cc_session_id` and `ov_session_id` for the current session; the CC side's session ID is also the filename of `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl`.
+Memories are filed under a peer derived from the repository you work in; see [Workspace peer](../configuration/02-client.md#workspace-peer). To give a directory that is not a repository its own memory, create `.openviking/config.json` in it containing `{"version": 1, "peer": {"id": "my-project"}}`.
 
 ## Troubleshooting
 
-| Symptom                                    | Cause                                                          | Fix                                                                                          |
-|--------------------------------------------|----------------------------------------------------------------|----------------------------------------------------------------------------------------------|
-| Plugin not activating                      | No `ov.conf` / `ovcli.conf` found                              | Run the [one-line installer](#one-line-installer-recommended), or set `OPENVIKING_MEMORY_ENABLED=1` plus URL/API_KEY env vars |
-| Hooks fire but recall is empty             | OpenViking server not running, or wrong URL                    | `curl "$(jq -r '.url' ~/.openviking/ovcli.conf)/health"`                                     |
-| MCP tools hit `127.0.0.1` instead of remote | `.mcp.json` only resolves `${VAR}`, no `ovcli.conf` integration | See [Why a function wrapper?](#why-a-function-wrapper)                                       |
-| Remote auth 401 / 403                      | Wrong API key or missing tenant headers                        | Verify `OPENVIKING_API_KEY`; for multi-tenant, also check `OPENVIKING_ACCOUNT` / `OPENVIKING_USER` |
-| `Stop` hook times out                      | Server slow + sync write path                                  | Leave `OPENVIKING_WRITE_PATH_ASYNC=true` (default), or raise the `Stop` timeout in `hooks/hooks.json` |
+| Issue | Cause | Solution |
+|---------|-------|-----|
+| Plugin is not activating | Missing `ov.conf` or `ovcli.conf` | Run the [installer](#install), or set `OPENVIKING_MEMORY_ENABLED=1` along with the URL/API_KEY environment variables |
+| MCP tools hit `127.0.0.1` instead of the remote server | `~/.openviking/ovcli.conf` has no `url` | Fix `ovcli.conf`, then restart Claude Code |
+| Remote auth 401 / 403 | Invalid credentials or insufficient permission | Check the active key in `ovcli.conf`; the MCP proxy re-reads it after auth failures |
+| Windows: once per session Claude Code says Git Bash wasn't found and a hook ran in PowerShell | Git for Windows is not installed, so Claude Code runs hooks in PowerShell | Nothing to fix: the OpenViking hooks ran correctly. Install [Git for Windows](https://gitforwindows.org/) to make the notice go away |
 
 ## See also
 
-- [Plugin README](https://github.com/volcengine/OpenViking/blob/main/examples/claude-code-memory-plugin/README.md) — exhaustive env-var tables, hook timeouts, debug logging, architecture diagram
-- [Migration notes](https://github.com/volcengine/OpenViking/blob/main/examples/claude-code-memory-plugin/MIGRATION.md) — upgrading from earlier plugin versions
-- [MCP Integration Guide](../guides/06-mcp-integration.md) — for MCP tool parameters and other clients
-- [Deployment Guide → CLI](../guides/03-deployment.md#cli) — `ovcli.conf` setup
+- [Capability Reference](./16-capability-reference.md) — capture, commits, recall, offline retries and settings shared by every host
+- [Plugin README](https://github.com/volcengine/OpenViking/blob/main/examples/agent-hook-plugin/hosts/claude-code/README.md)
+- [Plugin Settings](../configuration/02-client.md#plugin-settings)
+- [MCP Clients](./06-mcp-clients.md)

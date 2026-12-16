@@ -18,7 +18,7 @@ from openviking_cli.session.user_id import UserIdentifier
 
 def _ctx(role: Role = Role.ADMIN) -> RequestContext:
     return RequestContext(
-        user=UserIdentifier(account_id="acct-1", user_id="user-1", agent_id="agent-1"),
+        user=UserIdentifier(account_id="acct-1", user_id="user-1"),
         role=role,
     )
 
@@ -83,7 +83,6 @@ class FakeConsoleService:
             "context_counts": {},
             "today_tokens": {},
             "today_retrievals": {},
-            "agent_overview": {"total": 0, "items": []},
         }
 
     async def audit_logs(self, **kwargs):
@@ -131,17 +130,36 @@ async def test_console_router_splits_audit_filters():
 
 
 @pytest.mark.asyncio
-async def test_console_router_rejects_regular_user():
+async def test_console_router_allows_regular_user_dashboard_metrics():
     service = FakeConsoleService()
     transport = httpx.ASGITransport(
         app=_app_with_runtime(FakeRuntime(service), request_context=_user_ctx)
     )
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        response = await client.get("/api/v1/console/audit")
+        summary = await client.get("/api/v1/console/dashboard/summary")
+        tokens = await client.get(
+            "/api/v1/console/tokens",
+            params={"start_date": "2026-05-01", "end_date": "2026-05-12"},
+        )
+        commits = await client.get(
+            "/api/v1/console/context-commits",
+            params={"start_date": "2026-05-01", "end_date": "2026-05-12"},
+        )
+        audit = await client.get("/api/v1/console/audit")
 
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "PERMISSION_DENIED"
-    assert service.audit_call is None
+    assert summary.status_code == 200
+    assert tokens.status_code == 200
+    assert commits.status_code == 200
+    assert audit.status_code == 200
+    assert audit.json()["status"] == "ok"
+    for call in (
+        service.dashboard_call,
+        service.token_series_call,
+        service.context_commits_call,
+        service.audit_call,
+    ):
+        assert call["ctx"].user == UserIdentifier("acct-1", "user-1")
+        assert call["ctx"].role == Role.USER
 
 
 @pytest.mark.asyncio

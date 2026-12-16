@@ -28,6 +28,15 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+
+def build_credential_encryptor(encryption_config: Any) -> "FileEncryptor":
+    """Encrypt saved credentials even when file encryption is disabled."""
+    from openviking.crypto.providers import create_root_key_provider
+
+    config = encryption_config.model_dump()
+    return FileEncryptor(create_root_key_provider(config.get("provider", "local"), config))
+
+
 # Magic number: OpenViking Encryption v1
 MAGIC = b"OVE1"
 MAGIC_LENGTH = len(MAGIC)
@@ -83,6 +92,15 @@ class FileEncryptor:
             return PROVIDER_VOLCENGINE
         else:
             raise ValueError(f"Unknown provider type: {type(provider)}")
+
+    @property
+    def provider_type(self) -> int:
+        """Envelope provider-type marker byte (LOCAL/VAULT/VOLCENGINE).
+
+        Public read-only accessor used to pass the marker into the Rust binding's encryption
+        config (the marker is recorded in envelope headers; it is not key material).
+        """
+        return self._provider_type
 
     async def encrypt(self, account_id: str, plaintext: bytes) -> bytes:
         """

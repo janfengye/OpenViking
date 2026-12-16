@@ -3,244 +3,179 @@
 
 import json
 
+import httpx
 import pytest
 
 from openviking_cli.client.http import AsyncHTTPClient
+from openviking_cli.retrieve.types import ContextType
 from openviking_cli.utils.config import OPENVIKING_CLI_CONFIG_ENV
 
 
-def test_async_http_client_loads_missing_fields_from_ovcli_config(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+    path = tmp_path / "ovcli.conf"
+    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(path))
+    for var in (
+        "OPENVIKING_TIMEOUT",
+        "OPENVIKING_ACCOUNT",
+        "OPENVIKING_USER",
+        "OPENVIKING_ACTOR_PEER_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    return path
+
+
+@pytest.fixture
+def requests(monkeypatch):
+    captured = []
+    http_client = httpx.AsyncClient
+
+    def handle(request):
+        captured.append(request)
+        return httpx.Response(200, json={"status": "ok", "result": {}})
+
+    def create(**kwargs):
+        return http_client(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", create)
+    return captured
+
+
+async def test_legacy_client_uses_default_timeout_without_sending_unset_identity(requests):
+    client = AsyncHTTPClient(url="http://localhost:1933", api_key="api-key")
+    await client.initialize()
+    try:
+        assert await client.health()
+    finally:
+        await client.close()
+
+    (request,) = requests
+    assert request.headers["X-API-Key"] == "api-key"
+    assert not any(name.startswith("x-openviking-") for name in request.headers)
+    assert request.extensions["timeout"]["read"] == 180.0
+
+
+@pytest.mark.parametrize(
+    ("additional_headers", "header_value"),
+    [
+        ({}, "from-alias"),
+        ({"extra_headers": {"X-Custom": "from-main-field"}}, "from-main-field"),
+    ],
+    ids=["singular-alias", "plural-wins"],
+)
+async def test_legacy_config_aliases_are_applied_to_requests(
+    isolated_config, requests, additional_headers, header_value
+):
+    isolated_config.write_text(
+        json.dumps(
+            {
+                "url": "http://localhost:1933",
+                "agent_id": "legacy-agent",
+                "extra_header": {"X-Custom": "from-alias"},
+                "timeout": 12.5,
+                **additional_headers,
+            }
+        )
+    )
+
+    client = AsyncHTTPClient(user_id="legacy-user")
+    await client.initialize()
+    try:
+        assert await client.health()
+    finally:
+        await client.close()
+
+    (request,) = requests
+    assert request.headers["X-OpenViking-Actor-Peer"] == "legacy-agent"
+    assert request.headers["X-OpenViking-User"] == "legacy-user"
+    assert "X-OpenViking-Agent" not in request.headers
+    assert request.headers["X-Custom"] == header_value
+    assert request.extensions["timeout"]["read"] == 12.5
+
+
+async def test_legacy_gateway_token_stays_bound_to_configured_server(isolated_config, requests):
+    isolated_config.write_text(
         json.dumps(
             {
                 "url": "http://config-host:1933",
                 "api_key": "config-key",
-                "agent_id": "config-agent",
+                "gateway_token": "gateway-token",
                 "account": "config-account",
                 "user": "config-user",
+                "actor_peer_id": "config-actor",
                 "timeout": 12.5,
+                "profile": True,
             }
         )
     )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
     client = AsyncHTTPClient(url="http://explicit-host:1933")
-
-    assert client._url == "http://explicit-host:1933"
-    assert client._api_key == "config-key"
-    assert client._agent_id == "config-agent"
-    assert client._account == "config-account"
-    assert client._user_id == "config-user"
-    assert client._timeout == 12.5
-
-
-def test_async_http_client_explicit_values_override_ovcli_config(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
-        json.dumps(
-            {
-                "url": "http://config-host:1933",
-                "api_key": "config-key",
-                "account": "config-account",
-                "timeout": 12.5,
-            }
-        )
-    )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    client = AsyncHTTPClient(
-        url="http://explicit-host:1933",
-        api_key="explicit-key",
-        account="explicit-account",
-        timeout=33.0,
-    )
-
-    assert client._url == "http://explicit-host:1933"
-    assert client._api_key == "explicit-key"
-    assert client._account == "explicit-account"
-    assert client._timeout == 33.0
-
-
-@pytest.mark.asyncio
-async def test_async_http_client_user_id_sets_openviking_user_header(monkeypatch):
-    captured: dict[str, object] = {}
-
-    class FakeAsyncClient:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-    monkeypatch.setattr("openviking_cli.client.http.httpx.AsyncClient", FakeAsyncClient)
-
-    client = AsyncHTTPClient(
-        url="http://explicit-host:1933",
-        api_key="explicit-key",
-        account="explicit-account",
-        user_id="explicit-user",
-        agent_id="explicit-agent",
-        timeout=33.0,
-        extra_headers={},
-    )
     await client.initialize()
+    try:
+        assert await client.health()
+    finally:
+        await client.close()
 
-    assert client._user_id == "explicit-user"
-    assert captured["headers"] == {
-        "X-API-Key": "explicit-key",
-        "X-OpenViking-Agent": "explicit-agent",
-        "X-OpenViking-Account": "explicit-account",
-        "X-OpenViking-User": "explicit-user",
+    (request,) = requests
+    assert request.url.host == "explicit-host"
+    assert "X-Gateway-Token" not in request.headers
+    assert request.headers["X-API-Key"] == "config-key"
+    assert request.headers["X-OpenViking-Account"] == "config-account"
+    assert request.headers["X-OpenViking-User"] == "config-user"
+    assert request.headers["X-OpenViking-Actor-Peer"] == "config-actor"
+    assert request.extensions["timeout"]["read"] == 12.5
+    assert request.url.params["profile"] == "1"
+
+
+async def test_async_http_client_search_scope_stays_separate_from_actor_identity(requests):
+    client = AsyncHTTPClient(url="http://localhost:1933", agent_id="legacy-agent")
+    await client.initialize()
+    try:
+        await client.find(
+            "invoice",
+            target_uri="viking://~/memories",
+            options={"context_type": [ContextType.MEMORY, ContextType.RESOURCE]},
+        )
+        await client.search(
+            "invoice",
+            target_uri="viking://~/memories",
+            session_id="session-1",
+            options={"context_type": "skill"},
+        )
+    finally:
+        await client.close()
+
+    find, search = requests
+    assert find.headers["X-OpenViking-Actor-Peer"] == "legacy-agent"
+    assert search.headers["X-OpenViking-Actor-Peer"] == "legacy-agent"
+    assert find.url.path == "/api/v1/search/find"
+    assert json.loads(find.content) == {
+        "query": "invoice",
+        "target_uri": "viking://~/memories",
+        "limit": 10,
+        "context_type": ["memory", "resource"],
+    }
+    assert search.url.path == "/api/v1/search/search"
+    assert json.loads(search.content) == {
+        "query": "invoice",
+        "target_uri": "viking://~/memories",
+        "session_id": "session-1",
+        "limit": 10,
+        "context_type": "skill",
     }
 
 
-def test_async_http_client_rejects_unknown_ovcli_field(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(json.dumps({"ur": "http://localhost:1933"}))
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
+async def test_async_http_client_agent_identity_does_not_replace_message_peer(requests):
+    client = AsyncHTTPClient(url="http://localhost:1933", agent_id="legacy-agent")
+    await client.initialize()
+    try:
+        await client.add_message("session-1", "assistant", content="hello")
+        await client.add_message("session-1", "user", content="hi", peer_id="speaker")
+    finally:
+        await client.close()
 
-    with pytest.raises(ValueError, match=r"ovcli\.ur'.*ovcli\.url"):
-        AsyncHTTPClient()
-
-
-def test_async_http_client_reports_invalid_ovcli_value_path(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(json.dumps({"url": "http://localhost:1933", "timeout": "fast"}))
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    with pytest.raises(ValueError, match=r"Invalid value for 'ovcli\.timeout'"):
-        AsyncHTTPClient()
-
-
-def test_async_http_client_accepts_ovcli_upload_section(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
-        json.dumps(
-            {
-                "url": "http://config-host:1933",
-                "api_key": "config-key",
-                "upload": {
-                    "mode": "shared",
-                    "ignore_dirs": "node_modules,.cache",
-                    "include": "*.md,*.pdf",
-                    "exclude": "*.tmp,*.log",
-                },
-            }
-        )
-    )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    client = AsyncHTTPClient()
-
-    assert client._url == "http://config-host:1933"
-    assert client._api_key == "config-key"
-    assert client._upload_mode == "shared"
-
-
-def test_async_http_client_rejects_unknown_ovcli_upload_field(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
-        json.dumps(
-            {
-                "url": "http://localhost:1933",
-                "upload": {
-                    "unknown": "value",
-                },
-            }
-        )
-    )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    with pytest.raises(ValueError, match=r"ovcli\.upload\.unknown"):
-        AsyncHTTPClient()
-
-
-def test_async_http_client_loads_extra_headers_from_ovcli_config(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
-        json.dumps(
-            {
-                "url": "http://config-host:1933",
-                "api_key": "config-key",
-                "extra_headers": {
-                    "X-Custom-Header": "custom-value",
-                    "Authorization": "Bearer token",
-                },
-            }
-        )
-    )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    client = AsyncHTTPClient()
-
-    assert client._url == "http://config-host:1933"
-    assert client._extra_headers == {
-        "X-Custom-Header": "custom-value",
-        "Authorization": "Bearer token",
-    }
-
-
-def test_async_http_client_explicit_extra_headers_override_ovcli_config(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
-        json.dumps(
-            {
-                "url": "http://localhost:1933",
-                "api_key": "config-key",
-                "extra_headers": {"X-Custom-Header": "from-config"},
-            }
-        )
-    )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    client = AsyncHTTPClient(
-        extra_headers={"X-Custom-Header": "from-explicit", "Another-Header": "another-value"}
-    )
-
-    assert client._extra_headers == {
-        "X-Custom-Header": "from-explicit",
-        "Another-Header": "another-value",
-    }
-
-
-def test_async_http_client_loads_extra_header_alias_from_ovcli_config(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
-        json.dumps(
-            {
-                "url": "http://config-host:1933",
-                "api_key": "config-key",
-                "extra_header": {
-                    "X-Custom-Header": "custom-value",
-                    "Authorization": "Bearer token",
-                },
-            }
-        )
-    )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    client = AsyncHTTPClient()
-
-    assert client._url == "http://config-host:1933"
-    assert client._extra_headers == {
-        "X-Custom-Header": "custom-value",
-        "Authorization": "Bearer token",
-    }
-
-
-def test_async_http_client_prefers_extra_headers_over_alias(tmp_path, monkeypatch):
-    config_path = tmp_path / "ovcli.conf"
-    config_path.write_text(
-        json.dumps(
-            {
-                "url": "http://config-host:1933",
-                "api_key": "config-key",
-                "extra_headers": {"X-Custom-Header": "from-plural"},
-                "extra_header": {"X-Custom-Header": "from-singular"},
-            }
-        )
-    )
-    monkeypatch.setenv(OPENVIKING_CLI_CONFIG_ENV, str(config_path))
-
-    client = AsyncHTTPClient()
-
-    # extra_headers 优先
-    assert client._extra_headers == {"X-Custom-Header": "from-plural"}
+    for request in requests:
+        assert request.url.path == "/api/v1/sessions/session-1/messages"
+        assert request.headers["X-OpenViking-Actor-Peer"] == "legacy-agent"
+    assistant, user = requests
+    assert json.loads(assistant.content) == {"role": "assistant", "content": "hello"}
+    assert json.loads(user.content) == {"role": "user", "content": "hi", "peer_id": "speaker"}

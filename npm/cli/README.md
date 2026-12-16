@@ -12,13 +12,9 @@ npm i -g @openviking/cli
 
 This installs the `ov` binary for your platform (macOS, Linux, Windows).
 
-### Alternative install methods
+### Run without installing
 
 ```bash
-# via curl
-curl -fsSL https://openviking.tos-cn-beijing.volces.com/cli/install.sh | bash
-
-# one-shot with npx
 npx @openviking/cli --help
 ```
 
@@ -82,6 +78,7 @@ ov grep "TODO"
 | `health` | Quick health check |
 | `status` | Show server components status |
 | `config` | Configuration management |
+| `language` | Choose CLI display language (alias: `lang`) |
 | `version` | Show CLI and server version |
 | `task` | Track async processing tasks |
 
